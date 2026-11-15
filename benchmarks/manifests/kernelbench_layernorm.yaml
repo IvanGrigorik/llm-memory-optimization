@@ -1,0 +1,49 @@
+id: kernelbench_l1_40_layernorm
+description: KernelBench level 1 task 40, float32 LayerNorm of a 16x64x256x256 tensor over its last three dimensions, i.e. 16 rows of 4194304 elements.
+provenance: "ScalingIntelligence/KernelBench commit 423217d9fda91e0c2d67e4a43bf62f96f6d104f1, KernelBench/level1/40_LayerNorm.py"
+source_dir: ../kernelbench/layernorm
+editable_paths: [kernel.cuh]
+kernel_name: layernorm_kernel
+build:
+  - python3
+  - "{source_dir}/build.py"
+  - --source-dir
+  - "{source_dir}"
+  - --binary
+  - "{binary}"
+  - --cuda-arch
+  - "{cuda_arch}"
+run:
+  - "{binary}"
+  - --mode
+  - "{mode}"
+  - --size
+  - "{size}"
+  - --seed
+  - "{seed}"
+  - --warmups
+  - "{warmups}"
+  - --samples
+  - "{samples}"
+atol: 0.0001
+rtol: 0.0001
+correctness_cases:
+  - {id: canonical_16x4194304_seed7, size: 4194304, seed: 7}
+  - {id: tiny_2x7_seed5, size: 7, seed: 5}
+  - {id: constant_5x1000_seed19, size: 1000, seed: 19}
+  - {id: ragged_3x4097_seed11, size: 4097, seed: 11}
+  - {id: offset50_4x65536_seed13, size: 65536, seed: 13}
+  - {id: ragged_3x300007_seed30, size: 300007, seed: 30}
+performance_cases:
+  - {id: canonical_16x4194304, size: 4194304, seed: 23}
+contract:
+  interface: "launch_layernorm(const float* input, const float* weight, const float* bias, float* output, int rows, long long cols, float eps, cudaStream_t stream)"
+  semantics: "For each row r: mean = sum_c x[r,c]/cols, var = sum_c (x[r,c]-mean)^2/cols (biased), output[r,c] = (x[r,c]-mean)/sqrt(var+eps)*weight[c]+bias[c]; equivalent to the pinned torch.nn.LayerNorm over the last three dimensions. eps is 1e-5."
+  dtype: "Contiguous row-major float32 CUDA tensors. weight and bias have cols elements and are shared by every row. Preserve input, weight and bias exactly, write every output, use the supplied CUDA stream."
+  supported_sizes: "Performance only: 16 rows x 4194304 columns, so the canonical case has just 16 rows. Additional correctness cases: 2x7, 5x1000, 3x4097, 4x65536 and 3x300007. size means columns; the immutable driver maps rows. Arbitrary column counts, including ones not divisible by 4, must work."
+  observable_outputs: "Every output element is compared with PyTorch using atol=1e-4, rtol=1e-4, and input, weight and bias must remain identical. A bounded 2048-element sample adds an original-versus-candidate comparison."
+  input_generation: "Canonical input is seeded uniform[0,1) with the upstream default affine parameters, weight all ones and bias all zeros. Supplementary cases use random normal weight and bias, plus constant rows (zero variance: output equals bias), wide-range uniform, scaled normal, and normal inputs with a +50 common offset. The variance must be numerically stable for offset data, so computing it as E[x^2]-E[x]^2 in float32 fails; use two passes, Welford, or shifted sums."
+  timing: "CUDA events around the native launch using preallocated immutable input and output, ten warmups and paired batches; compilation, allocation, random generation and Python imports excluded. Main speedup is versus the CUDA seed. A separate final comparison reports CUDA-event timing versus PyTorch."
+  cache_policy: "Canonical input and output are 256 MiB each, larger than the 96 MiB L2. Input is reused between samples with warmups. NCU cache control is recorded separately."
+  build: "kernel.cuh is #included by the immutable bridge.cu, which calls launch_layernorm and then returns cudaGetLastError(). One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -shared -Xcompiler -fPIC -arch=<cuda_arch> bridge.cu. There is no -rdc, no extra library and no extra flag; kernel.cuh must define launch_layernorm and layernorm_kernel and include its own headers. launch_layernorm may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream."
+  restrictions: "Only kernel.cuh may change. Preserve the launch_layernorm interface and the literal layernorm_kernel name for the main kernel. Do not edit bridge, build, reference, driver, shapes, tolerances, timing or checks. Do not cache computed results between calls, modify inputs, launch work outside the supplied stream, or skip elements."

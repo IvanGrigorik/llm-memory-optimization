@@ -1,0 +1,1 @@
+Extended the best two-column kernel to prefetch N/S for all eight z-planes (32 independent loads) before computing, instead of four at a time. Power remains L2-only and loads inside the compute loop. Launch bounds allow up to 64 registers so the prefetched values stay in registers, aiming to cut the long-scoreboard stalls.

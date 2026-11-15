@@ -1,0 +1,1 @@
+Each thread now owns an adjacent (x, x+1) pair and uses float2 loads/stores, halving global memory instructions and reducing W/E shuffles from six to two per z-plane. Grouped prefetch covers N/S/power for four z-planes; power and stores use L2-only PTX vector ops. Tile is 64x8 with 256 threads (16 outputs/thread), single wave.

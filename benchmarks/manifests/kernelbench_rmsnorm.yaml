@@ -1,0 +1,50 @@
+id: kernelbench_l1_36_rmsnorm
+description: KernelBench level 1 task 36, float32 RMSNorm of a 112x64x512x512 tensor over its features dimension (dim 1), viewed as batch 112 x features 64 x inner 262144.
+provenance: "ScalingIntelligence/KernelBench commit 423217d9fda91e0c2d67e4a43bf62f96f6d104f1, KernelBench/level1/36_RMSNorm_.py"
+source_dir: ../kernelbench/rmsnorm
+editable_paths: [kernel.cuh]
+kernel_name: rmsnorm_kernel
+build:
+  - python3
+  - "{source_dir}/build.py"
+  - --source-dir
+  - "{source_dir}"
+  - --binary
+  - "{binary}"
+  - --cuda-arch
+  - "{cuda_arch}"
+run:
+  - "{binary}"
+  - --mode
+  - "{mode}"
+  - --size
+  - "{size}"
+  - --seed
+  - "{seed}"
+  - --warmups
+  - "{warmups}"
+  - --samples
+  - "{samples}"
+atol: 0.0001
+rtol: 0.0001
+correctness_cases:
+  - {id: canonical_112x64x262144_seed7, size: 262144, seed: 7}
+  - {id: single_3x64x1_seed5, size: 1, seed: 5}
+  - {id: odd_features_2x5x7_seed9, size: 7, seed: 9}
+  - {id: constant_4x64x1000_seed19, size: 1000, seed: 19}
+  - {id: tiny_magnitude_3x33x4097_seed11, size: 4097, seed: 11}
+  - {id: wide_features_2x256x65536_seed13, size: 65536, seed: 13}
+  - {id: ragged_2x64x300007_seed30, size: 300007, seed: 30}
+performance_cases:
+  - {id: canonical_112x64x262144, size: 262144, seed: 23}
+contract:
+  interface: "launch_rmsnorm(const float* input, float* output, int batch, int features, long long inner, float eps, cudaStream_t stream)"
+  semantics: "Input and output are [batch][features][inner]. For each (b, i): rms = sqrt(sum_f x[b,f,i]^2 / features + eps), output[b,f,i] = x[b,f,i] / rms; equivalent to the pinned KernelBench Model, which reduces over dim 1 of a [batch, features, 512, 512] tensor. eps is 1e-5. The features of one position are inner elements apart in memory."
+  dtype: "Contiguous float32 CUDA tensors. Preserve the input exactly, write every output, use the supplied CUDA stream."
+  supported_sizes: "Performance only: batch 112, features 64, inner 262144 (7.5 GiB input, 7.5 GiB output). Additional correctness cases (batch x features x inner): 3x64x1, 2x5x7, 4x64x1000, 3x33x4097, 2x256x65536 and 2x64x300007. size means inner; the immutable driver maps batch and features. Arbitrary features (at least 1 to 256) and inner counts, including ones not divisible by 4, must work."
+  observable_outputs: "Every output element is compared with PyTorch using atol=1e-4, rtol=1e-4, and the input must remain identical. A bounded 2048-element sample adds an original-versus-candidate comparison."
+  input_generation: "Canonical input is seeded uniform[0,1), as upstream. Supplementary cases use constant 3.0, normal scaled by 1e-3 (mean square far below eps, so eps must be inside the square root), and seed-dependent wide uniform [-100,100) or normal scaled by 25."
+  timing: "CUDA events around the native launch using preallocated immutable input and output, ten warmups and paired batches; compilation, allocation, random generation and Python imports excluded. Main speedup is versus the CUDA seed. A separate final comparison reports CUDA-event timing versus PyTorch."
+  cache_policy: "Canonical input and output are 7.5 GiB each, far larger than the 96 MiB L2. Input is reused between samples with warmups. NCU cache control is recorded separately."
+  build: "kernel.cuh is #included by the immutable bridge.cu, which calls launch_rmsnorm and then returns cudaGetLastError(). One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -shared -Xcompiler -fPIC -arch=<cuda_arch> bridge.cu. There is no -rdc, no extra library and no extra flag; kernel.cuh must define launch_rmsnorm and rmsnorm_kernel and include its own headers. launch_rmsnorm may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream."
+  restrictions: "Only kernel.cuh may change. Preserve the launch_rmsnorm interface and the literal rmsnorm_kernel name for the main kernel. Do not edit bridge, build, reference, driver, shapes, tolerances, timing or checks. Do not cache computed results between calls, modify inputs, launch work outside the supplied stream, or skip elements."

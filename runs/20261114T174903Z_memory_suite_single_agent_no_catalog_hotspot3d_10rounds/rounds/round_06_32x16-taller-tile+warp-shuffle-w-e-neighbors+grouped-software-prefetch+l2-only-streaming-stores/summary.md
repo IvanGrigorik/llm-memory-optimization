@@ -1,0 +1,1 @@
+Restored __ldg input loads and grew the block to 32x16 (512 threads, 3 blocks/SM = 48 warps). The taller tile reduces halo-row overhead (18 input rows per 16 output rows vs 10 per 8) and shrinks the per-SM L1 footprint, aiming to raise the N/S L1 hit rate and cut L2 input traffic while keeping the grouped prefetch and streaming stores.

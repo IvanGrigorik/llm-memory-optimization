@@ -1,0 +1,203 @@
+layout_version: 3
+benchmark:
+  id: kernelbench_l1_40_layernorm
+  source_dir: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/kernelbench/layernorm
+  editable_paths:
+  - kernel.cuh
+  build:
+  - python3
+  - '{source_dir}/build.py'
+  - --source-dir
+  - '{source_dir}'
+  - --binary
+  - '{binary}'
+  - --cuda-arch
+  - '{cuda_arch}'
+  run:
+  - '{binary}'
+  - --mode
+  - '{mode}'
+  - --size
+  - '{size}'
+  - --seed
+  - '{seed}'
+  - --warmups
+  - '{warmups}'
+  - --samples
+  - '{samples}'
+  correctness_cases:
+  - id: canonical_16x4194304_seed7
+    size: 4194304
+    seed: 7
+  - id: tiny_2x7_seed5
+    size: 7
+    seed: 5
+  - id: constant_5x1000_seed19
+    size: 1000
+    seed: 19
+  - id: ragged_3x4097_seed11
+    size: 4097
+    seed: 11
+  - id: offset50_4x65536_seed13
+    size: 65536
+    seed: 13
+  - id: ragged_3x300007_seed30
+    size: 300007
+    seed: 30
+  performance_cases:
+  - id: canonical_16x4194304
+    size: 4194304
+    seed: 23
+  kernel_name: layernorm_kernel
+  atol: 0.0001
+  rtol: 0.0001
+  description: KernelBench level 1 task 40, float32 LayerNorm of a 16x64x256x256 tensor
+    over its last three dimensions, i.e. 16 rows of 4194304 elements.
+  provenance: ScalingIntelligence/KernelBench commit 423217d9fda91e0c2d67e4a43bf62f96f6d104f1,
+    KernelBench/level1/40_LayerNorm.py
+  contract:
+    interface: launch_layernorm(const float* input, const float* weight, const float*
+      bias, float* output, int rows, long long cols, float eps, cudaStream_t stream)
+    semantics: 'For each row r: mean = sum_c x[r,c]/cols, var = sum_c (x[r,c]-mean)^2/cols
+      (biased), output[r,c] = (x[r,c]-mean)/sqrt(var+eps)*weight[c]+bias[c]; equivalent
+      to the pinned torch.nn.LayerNorm over the last three dimensions. eps is 1e-5.'
+    dtype: Contiguous row-major float32 CUDA tensors. weight and bias have cols elements
+      and are shared by every row. Preserve input, weight and bias exactly, write
+      every output, use the supplied CUDA stream.
+    supported_sizes: 'Performance only: 16 rows x 4194304 columns, so the canonical
+      case has just 16 rows. Additional correctness cases: 2x7, 5x1000, 3x4097, 4x65536
+      and 3x300007. size means columns; the immutable driver maps rows. Arbitrary
+      column counts, including ones not divisible by 4, must work.'
+    observable_outputs: Every output element is compared with PyTorch using atol=1e-4,
+      rtol=1e-4, and input, weight and bias must remain identical. A bounded 2048-element
+      sample adds an original-versus-candidate comparison.
+    input_generation: 'Canonical input is seeded uniform[0,1) with the upstream default
+      affine parameters, weight all ones and bias all zeros. Supplementary cases use
+      random normal weight and bias, plus constant rows (zero variance: output equals
+      bias), wide-range uniform, scaled normal, and normal inputs with a +50 common
+      offset. The variance must be numerically stable for offset data, so computing
+      it as E[x^2]-E[x]^2 in float32 fails; use two passes, Welford, or shifted sums.'
+    timing: CUDA events around the native launch using preallocated immutable input
+      and output, ten warmups and paired batches; compilation, allocation, random
+      generation and Python imports excluded. Main speedup is versus the CUDA seed.
+      A separate final comparison reports CUDA-event timing versus PyTorch.
+    cache_policy: Canonical input and output are 256 MiB each, larger than the 96
+      MiB L2. Input is reused between samples with warmups. NCU cache control is recorded
+      separately.
+    build: 'kernel.cuh is #included by the immutable bridge.cu, which calls launch_layernorm
+      and then returns cudaGetLastError(). One translation unit is compiled as: nvcc
+      -O3 -lineinfo -std=c++17 -shared -Xcompiler -fPIC -arch=<cuda_arch> bridge.cu.
+      There is no -rdc, no extra library and no extra flag; kernel.cuh must define
+      launch_layernorm and layernorm_kernel and include its own headers. launch_layernorm
+      may launch several kernels and use temporary device memory it allocates and
+      frees, as long as all work stays on the supplied stream.'
+    restrictions: Only kernel.cuh may change. Preserve the launch_layernorm interface
+      and the literal layernorm_kernel name for the main kernel. Do not edit bridge,
+      build, reference, driver, shapes, tolerances, timing or checks. Do not cache
+      computed results between calls, modify inputs, launch work outside the supplied
+      stream, or skip elements.
+  manifest_path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/kernelbench_layernorm.yaml
+config:
+  model:
+    model_id: deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017
+    api_key_env: DEEPINFRA_API_KEY
+    stream: true
+    timeout: 120
+    max_tokens: 32768
+    reasoning_effort: high
+    retries:
+      enabled: true
+      max_attempts: 3
+      initial_delay_seconds: 1
+      delay_step_seconds: 2
+      max_delay_seconds: 30
+    input_cost_per_million: 0.098
+    output_cost_per_million: 0.294
+  cuda_arch: sm_89
+  sanitizer: required
+  mode: profiler_guided
+  strategy_guidance:
+    source: memory_optimization_strategy.json
+  agent_steps:
+    finder: 50
+    fixer: 50
+  limits:
+    max_rounds: 5
+    max_repairs: 3
+    max_llm_calls: 100000
+    max_gpu_invocations: 500
+    max_wall_minutes: null
+    max_cost_usd: 20
+  timeouts:
+    build: 120
+    check: 600
+    timing: 180
+    profile: 600
+  timing:
+    warmups: 10
+    batches: 5
+    samples_per_batch: 20
+  profiling:
+    collect_systems: false
+hardware:
+  tools:
+    nvcc:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.venv/lib/python3.12/site-packages/nvidia/cu13/bin/nvcc
+      version: 'nvcc: NVIDIA (R) Cuda compiler driver
+
+        Copyright (c) 2005-2026 NVIDIA Corporation
+
+        Built on Fri_May_08_10:53:34_AM_PDT_2026
+
+        Cuda compilation tools, release 13.2, V13.2.86
+
+        Build cuda_13.2.r13.2/compiler.37953736_0'
+      returncode: 0
+    ncu:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/nsight-compute/nsight-compute-2026.1.1/ncu
+      version: 'NVIDIA (R) Nsight Compute Command Line Profiler
+
+        Copyright (c) 2018-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 37634170) (public-release)'
+      returncode: 0
+    nsys:
+      available: false
+      path: null
+    compute-sanitizer:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/sanitizer/bin/compute-sanitizer
+      version: 'NVIDIA (R) Compute Sanitizer
+
+        Copyright (c) 2020-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 38000597) (public-release)'
+      returncode: 0
+    nvidia-smi:
+      available: true
+      path: /usr/bin/nvidia-smi
+      version: 'NVIDIA-SMI version  : 595.99.02
+
+        NVML version        : 595.99
+
+        DRIVER version      : 595.99.02
+
+        CUDA Version        : 13.2'
+      returncode: 0
+  gpus:
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-7f2ae897-96ff-9468-693b-5edb72824d0f
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-d1387f31-7f66-4d45-b18f-d75d94401739
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  errors: []
+strategy_guidance:
+  prompt_set: memopt_prompts
+  source: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json
+  catalog_sha256: c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c
+  prompts_sha256: c88a82081025537377afa31e98d9c6829a5cea2c560c24894597cc3689471f81

@@ -1,0 +1,1 @@
+Same 64x64 tiled transpose as the previous attempt, but the generic fallback kernel's store indices are fixed (output[ocol*rows + orow] with ocol = input column, orow = input row); the previous version wrote the identity for the odd shapes. Fast path unchanged: float4 loads and float4 stores through a padded tile[64][65], 256 threads, full occupancy.

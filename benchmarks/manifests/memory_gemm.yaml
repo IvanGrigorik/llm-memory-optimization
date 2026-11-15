@@ -1,0 +1,22 @@
+id: memory_gemm
+description: FP16 x FP16 -> FP32 matrix multiply C = A*B, 4096x4096x4096, row-major, on tensor cores.
+provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite.
+source_dir: ../memory/gemm
+editable_paths: [kernel.cuh]
+kernel_name: gemm_kernel
+build: [nvcc, -O3, -lineinfo, -std=c++17, '-arch={cuda_arch}', '{source_dir}/driver.cu', -o, '{binary}']
+run: ['{binary}', --mode, '{mode}', --size, '{size}', --seed, '{seed}', --warmups, '{warmups}', --samples, '{samples}']
+atol: 0.005
+rtol: 0.0001
+correctness_cases:
+- {id: canonical_4096x4096x4096_seed7, size: 4096, seed: 7}
+- {id: tiny_1x1x1_seed5, size: 1, seed: 5}
+- {id: ragged_17x33x65_seed11, size: 65, seed: 11}
+- {id: ragged_1031x4097x2049_seed13, size: 4097, seed: 13}
+- {id: square_1000_seed17, size: 1000, seed: 17}
+- {id: ragged_130x260x300_seed19, size: 300, seed: 19}
+performance_cases:
+- {id: canonical_4096x4096x4096, size: 4096, seed: 23}
+contract: {interface: 'launch_gemm(const __half* A, const __half* B, float* C, int M, int N, int K, cudaStream_t stream)', semantics: 'C[m,n] = sum_k A[m,k] * B[k,n] for m < M, n < N. A is M x K, B is K x N, C is M x N, all contiguous row-major with leading dimensions K, N and N.', dtype: 'A and B are FP16 (values in [-1, 1]), C is FP32. Accumulate in FP32: FP16 accumulation exceeds the tolerance at K=4096. A and B must stay unchanged and every C element must be written.', supported_sizes: 'Timed: M=N=K=4096. Correctness also covers 1x1x1, 17x33x65, 1031x4097x2049, 1000x1000x1000 and 130x260x300 (MxNxK). size selects the shape from the driver''s fixed table; M, N and K need not be multiples of 8, 16 or the tile size.', observable_outputs: 'Each checked output must be within 1e-4 + 2e-5 * sum_k |A[m,k]*B[k,n]| of a double-precision CPU product. Shapes up to 2.2e9 multiply-adds are checked in full; larger ones check the first and last rows and columns and 32768 random outputs, and every output
+    must be finite (C is NaN-filled first). A 2048-element sample is also compared with the baseline kernel''s output (atol 5e-3, rtol 1e-4).', timing: CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded., cache_policy: 'A and B are 32 MiB each and fit in the 96 MiB L2 together; C is 64 MiB, so the three together (128 MiB) do not.', build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_gemm on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> driver.cu, with no -rdc, extra library or extra flag. kernel.cuh must define launch_gemm and gemm_kernel and include its own headers. launch_gemm may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.', restrictions: 'Only kernel.cuh may change. Preserve the launch_gemm interface
+    and the literal gemm_kernel name of the main kernel. Do not call cuBLAS, cuBLASLt, CUTLASS or any other library GEMM. Do not edit the driver, shapes, tolerances, timing or checks, and do not cache results between calls.'}

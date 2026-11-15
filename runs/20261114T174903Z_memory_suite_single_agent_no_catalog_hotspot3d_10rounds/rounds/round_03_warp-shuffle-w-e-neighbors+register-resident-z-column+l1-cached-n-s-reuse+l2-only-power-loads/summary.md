@@ -1,0 +1,1 @@
+Removed shared memory and the block barrier. Warp shuffles supply W/E from the register-resident z-column; only lane 0/31 issue predicated halo loads. N/S and center loads stay in L1 (read-only path) for reuse across adjacent warps, while power uses L2-only __ldcg to avoid evicting input. Launch bounds target 6 blocks/SM (48 warps) and max-L1 carveout.

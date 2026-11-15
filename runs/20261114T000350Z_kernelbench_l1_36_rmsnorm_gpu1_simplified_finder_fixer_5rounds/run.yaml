@@ -1,0 +1,232 @@
+layout_version: 3
+benchmark:
+  id: kernelbench_l1_36_rmsnorm
+  source_dir: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/kernelbench/rmsnorm
+  editable_paths:
+  - kernel.cuh
+  build:
+  - python3
+  - '{source_dir}/build.py'
+  - --source-dir
+  - '{source_dir}'
+  - --binary
+  - '{binary}'
+  - --cuda-arch
+  - '{cuda_arch}'
+  run:
+  - '{binary}'
+  - --mode
+  - '{mode}'
+  - --size
+  - '{size}'
+  - --seed
+  - '{seed}'
+  - --warmups
+  - '{warmups}'
+  - --samples
+  - '{samples}'
+  correctness_cases:
+  - id: canonical_112x64x262144_seed7
+    size: 262144
+    seed: 7
+  - id: single_3x64x1_seed5
+    size: 1
+    seed: 5
+  - id: odd_features_2x5x7_seed9
+    size: 7
+    seed: 9
+  - id: constant_4x64x1000_seed19
+    size: 1000
+    seed: 19
+  - id: tiny_magnitude_3x33x4097_seed11
+    size: 4097
+    seed: 11
+  - id: wide_features_2x256x65536_seed13
+    size: 65536
+    seed: 13
+  - id: ragged_2x64x300007_seed30
+    size: 300007
+    seed: 30
+  performance_cases:
+  - id: canonical_112x64x262144
+    size: 262144
+    seed: 23
+  kernel_name: rmsnorm_kernel
+  atol: 0.0001
+  rtol: 0.0001
+  description: KernelBench level 1 task 36, float32 RMSNorm of a 112x64x512x512 tensor
+    over its features dimension (dim 1), viewed as batch 112 x features 64 x inner
+    262144.
+  provenance: ScalingIntelligence/KernelBench commit 423217d9fda91e0c2d67e4a43bf62f96f6d104f1,
+    KernelBench/level1/36_RMSNorm_.py
+  contract:
+    interface: launch_rmsnorm(const float* input, float* output, int batch, int features,
+      long long inner, float eps, cudaStream_t stream)
+    semantics: 'Input and output are [batch][features][inner]. For each (b, i): rms
+      = sqrt(sum_f x[b,f,i]^2 / features + eps), output[b,f,i] = x[b,f,i] / rms; equivalent
+      to the pinned KernelBench Model, which reduces over dim 1 of a [batch, features,
+      512, 512] tensor. eps is 1e-5. The features of one position are inner elements
+      apart in memory.'
+    dtype: Contiguous float32 CUDA tensors. Preserve the input exactly, write every
+      output, use the supplied CUDA stream.
+    supported_sizes: 'Performance only: batch 112, features 64, inner 262144 (7.5
+      GiB input, 7.5 GiB output). Additional correctness cases (batch x features x
+      inner): 3x64x1, 2x5x7, 4x64x1000, 3x33x4097, 2x256x65536 and 2x64x300007. size
+      means inner; the immutable driver maps batch and features. Arbitrary features
+      (at least 1 to 256) and inner counts, including ones not divisible by 4, must
+      work.'
+    observable_outputs: Every output element is compared with PyTorch using atol=1e-4,
+      rtol=1e-4, and the input must remain identical. A bounded 2048-element sample
+      adds an original-versus-candidate comparison.
+    input_generation: Canonical input is seeded uniform[0,1), as upstream. Supplementary
+      cases use constant 3.0, normal scaled by 1e-3 (mean square far below eps, so
+      eps must be inside the square root), and seed-dependent wide uniform [-100,100)
+      or normal scaled by 25.
+    timing: CUDA events around the native launch using preallocated immutable input
+      and output, ten warmups and paired batches; compilation, allocation, random
+      generation and Python imports excluded. Main speedup is versus the CUDA seed.
+      A separate final comparison reports CUDA-event timing versus PyTorch.
+    cache_policy: Canonical input and output are 7.5 GiB each, far larger than the
+      96 MiB L2. Input is reused between samples with warmups. NCU cache control is
+      recorded separately.
+    build: 'kernel.cuh is #included by the immutable bridge.cu, which calls launch_rmsnorm
+      and then returns cudaGetLastError(). One translation unit is compiled as: nvcc
+      -O3 -lineinfo -std=c++17 -shared -Xcompiler -fPIC -arch=<cuda_arch> bridge.cu.
+      There is no -rdc, no extra library and no extra flag; kernel.cuh must define
+      launch_rmsnorm and rmsnorm_kernel and include its own headers. launch_rmsnorm
+      may launch several kernels and use temporary device memory it allocates and
+      frees, as long as all work stays on the supplied stream.'
+    restrictions: Only kernel.cuh may change. Preserve the launch_rmsnorm interface
+      and the literal rmsnorm_kernel name for the main kernel. Do not edit bridge,
+      build, reference, driver, shapes, tolerances, timing or checks. Do not cache
+      computed results between calls, modify inputs, launch work outside the supplied
+      stream, or skip elements.
+  manifest_path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/kernelbench_rmsnorm.yaml
+config:
+  model:
+    model_id: deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017
+    api_key_env: DEEPINFRA_API_KEY
+    stream: true
+    timeout: 120
+    max_tokens: 32768
+    reasoning_effort: high
+    retries:
+      enabled: true
+      max_attempts: 3
+      initial_delay_seconds: 1
+      delay_step_seconds: 2
+      max_delay_seconds: 30
+    input_cost_per_million: 0.098
+    output_cost_per_million: 0.294
+  cuda_arch: sm_89
+  sanitizer: required
+  mode: profiler_guided
+  strategy_guidance:
+    source: memory_optimization_strategy.json
+  agent_steps:
+    finder: 50
+    fixer: 50
+  limits:
+    max_rounds: 5
+    max_repairs: 3
+    max_llm_calls: 100000
+    max_gpu_invocations: 500
+    max_wall_minutes: null
+    max_cost_usd: 20
+  timeouts:
+    build: 120
+    check: 600
+    timing: 180
+    profile: 600
+  timing:
+    warmups: 10
+    batches: 5
+    samples_per_batch: 20
+  profiling:
+    collect_systems: false
+    metrics:
+    - dram__bytes_read.sum
+    - dram__bytes_write.sum
+    - dram__throughput.avg.pct_of_peak_sustained_elapsed
+    - l1tex__t_sector_hit_rate.pct
+    - lts__t_sector_hit_rate.pct
+    - sm__warps_active.avg.pct_of_peak_sustained_active
+    - smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct
+    - l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum
+    - l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum
+    - l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum
+hardware:
+  tools:
+    nvcc:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.venv/lib/python3.12/site-packages/nvidia/cu13/bin/nvcc
+      version: 'nvcc: NVIDIA (R) Cuda compiler driver
+
+        Copyright (c) 2005-2026 NVIDIA Corporation
+
+        Built on Fri_May_08_10:53:34_AM_PDT_2026
+
+        Cuda compilation tools, release 13.2, V13.2.86
+
+        Build cuda_13.2.r13.2/compiler.37953736_0'
+      returncode: 0
+    ncu:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/nsight-compute/nsight-compute-2026.1.1/ncu
+      version: 'NVIDIA (R) Nsight Compute Command Line Profiler
+
+        Copyright (c) 2018-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 37634170) (public-release)'
+      returncode: 0
+    nsys:
+      available: false
+      path: null
+    cuobjdump:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.venv/lib/python3.12/site-packages/nvidia/cu13/bin/cuobjdump
+      version: 'cuobjdump: NVIDIA (R) fat binary listing tool
+
+        Copyright (c) 2005-2026 NVIDIA Corporation
+
+        Built on Fri_May_08_10:53:34_AM_PDT_2026
+
+        Cuda compilation tools, release 13.2, V13.2.86
+
+        Build cuda_13.2.r13.2/compiler.37953736_0'
+      returncode: 0
+    compute-sanitizer:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/sanitizer/bin/compute-sanitizer
+      version: 'NVIDIA (R) Compute Sanitizer
+
+        Copyright (c) 2020-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 38000597) (public-release)'
+      returncode: 0
+    nvidia-smi:
+      available: true
+      path: /usr/bin/nvidia-smi
+      version: 'NVIDIA-SMI version  : 595.99.02
+
+        NVML version        : 595.99
+
+        DRIVER version      : 595.99.02
+
+        CUDA Version        : 13.2'
+      returncode: 0
+  gpus:
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-7f2ae897-96ff-9468-693b-5edb72824d0f
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-d1387f31-7f66-4d45-b18f-d75d94401739
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  errors: []
+strategy_guidance:
+  prompt_set: memopt_prompts
+  source: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json
+  catalog_sha256: e8a39cadc5c68c2181a046ac5cd7b775088069c3480ead92995639427bf54c49
+  prompts_sha256: 399e1bb8d0f587f3b60454defe052df06bd885cf2b48e484bc0a5002c912bc74

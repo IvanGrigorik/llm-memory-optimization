@@ -1,0 +1,1 @@
+Switched to a 32x8 tile with 256 threads (one column/thread) so the 10.9KB shared tile permits 6 blocks/SM, restoring full 48-warp occupancy while keeping the ~4x reduction in global input loads. Aligned float4 staging and z-plane register rolling are retained; launch bounds force <=42 registers.

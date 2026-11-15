@@ -1,0 +1,1 @@
+Repaired: the main vectorized kernel is now literally named histogram_kernel (helpers renamed histogram_kernel_scalar / histogram_kernel_chunk). Strategy unchanged: shared-memory privatized bins with one global atomicAdd per bin per block, 16 B int4 loads with 4-deep unroll, scalar tail, occupancy-based grid, and a bin-partitioned fallback for num_bins*4 > 32 KB.

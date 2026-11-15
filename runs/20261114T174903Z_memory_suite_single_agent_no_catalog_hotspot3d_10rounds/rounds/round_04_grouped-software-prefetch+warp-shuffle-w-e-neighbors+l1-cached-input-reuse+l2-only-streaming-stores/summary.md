@@ -1,0 +1,1 @@
+Kept the barrier-free warp-shuffle kernel but added grouped prefetch: N/S/power for four z-planes are loaded into registers before computing them, giving 12 independent outstanding loads per thread. Streaming stores (__stcg) bypass L1 so input lines stay cached. Launch bounds keep 6 blocks/SM (48 warps).

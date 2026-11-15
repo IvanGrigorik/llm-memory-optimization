@@ -1,0 +1,1 @@
+Fixed the halo orientation (east/west were swapped) and 16B-aligned the shared arrays for cp.async. Keeps the three-buffer z-pipeline: cp.async loads plane z+3 while plane z is computed, with 32x16 tiles and 16 outputs/thread.

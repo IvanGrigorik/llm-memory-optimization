@@ -1,0 +1,172 @@
+// LayerNorm (last 3 dims) as two fully parallel passes over (row, column-chunk) tiles.
+//   pass 1: ln_partial_kernel -> per-tile sum / sum-of-squares partials (one read of x)
+//   pass 2: layernorm_kernel  -> each tile re-reduces its row's partials, then applies w,b
+// Statistics are accumulated on y = x - off, with one row-uniform offset off = x[row,0],
+// so var = E[y^2] - E[y]^2 has no catastrophic cancellation (mean cancels exactly).
+// float4 vectorized when cols % 4 == 0, scalar otherwise (odd sizes / tails safe).
+#pragma once
+#include <cuda_runtime.h>
+#include <cmath>
+
+namespace ln_impl {
+constexpr int       kThreads     = 512;
+constexpr long long kTargetChunk = 16384;   // columns handled by one block
+constexpr int       kMaxBlocks   = 16384;   // partial-scratch capacity
+
+__device__ float g_part_sum[kMaxBlocks];
+__device__ float g_part_sumsq[kMaxBlocks];
+
+// Block-wide reduction of (s, q); result broadcast to every thread.
+__device__ __forceinline__ void block_reduce2(float& s, float& q, float* shs, float* shq) {
+    const int lane   = threadIdx.x & 31;
+    const int warp   = threadIdx.x >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s += __shfl_down_sync(0xffffffffu, s, off);
+        q += __shfl_down_sync(0xffffffffu, q, off);
+    }
+    if (lane == 0) { shs[warp] = s; shq[warp] = q; }
+    __syncthreads();
+    if (warp == 0) {
+        s = (lane < nwarps) ? shs[lane] : 0.0f;
+        q = (lane < nwarps) ? shq[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, off);
+            q += __shfl_down_sync(0xffffffffu, q, off);
+        }
+        if (lane == 0) { shs[0] = s; shq[0] = q; }
+    }
+    __syncthreads();
+    s = shs[0];
+    q = shq[0];
+}
+} // namespace ln_impl
+
+// ---------------------------------------------------------------------------
+// Pass 1: partial statistics of one tile.  blockIdx.x = row, blockIdx.y = chunk
+// (row varies fastest, so concurrently running blocks share the same
+//  weight/bias slice -> those stay resident in L2 for pass 2).
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(ln_impl::kThreads)
+ln_partial_kernel(const float* __restrict__ input, int row0, long long cols,
+                  long long chunk, int bpr, int vec) {
+    using namespace ln_impl;
+    const int row = row0 + blockIdx.x;
+    const int c   = blockIdx.y;
+
+    const long long start = (long long)c * chunk;
+    long long end = start + chunk;
+    if (end > cols) end = cols;
+
+    const float* base = input + (size_t)row * (size_t)cols;
+    const float off = base[0];                 // row-uniform offset (numerics)
+    float s = 0.0f, q = 0.0f;
+
+    if (vec) {
+        const long long n4 = (end - start) >> 2;
+        const float4* p = reinterpret_cast<const float4*>(base + start);
+        #pragma unroll 4
+        for (long long i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v = p[i];
+            const float a = v.x - off, b = v.y - off, cc = v.z - off, d = v.w - off;
+            s += (a + b) + (cc + d);
+            q += (a * a + b * b) + (cc * cc + d * d);
+        }
+    } else {
+        for (long long i = start + threadIdx.x; i < end; i += blockDim.x) {
+            const float a = base[i] - off;
+            s += a;
+            q += a * a;
+        }
+    }
+
+    __shared__ float shs[32], shq[32];
+    block_reduce2(s, q, shs, shq);
+    if (threadIdx.x == 0) {
+        const int idx = blockIdx.x * bpr + c;
+        g_part_sum[idx]   = s;
+        g_part_sumsq[idx] = q;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: finish the row statistics and write the normalized tile.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(ln_impl::kThreads)
+layernorm_kernel(const float* __restrict__ input, const float* __restrict__ weight,
+                 const float* __restrict__ bias, float* __restrict__ output,
+                 int row0, long long cols, long long chunk, int bpr, float eps, int vec) {
+    using namespace ln_impl;
+    const int row = row0 + blockIdx.x;
+    const int c   = blockIdx.y;
+
+    const float* ps = ln_impl::g_part_sum   + blockIdx.x * bpr;
+    const float* pq = ln_impl::g_part_sumsq + blockIdx.x * bpr;
+    float s = 0.0f, q = 0.0f;
+    for (int i = threadIdx.x; i < bpr; i += blockDim.x) { s += ps[i]; q += pq[i]; }
+    __shared__ float shs[32], shq[32];
+    block_reduce2(s, q, shs, shq);
+
+    const float* bin = input  + (size_t)row * (size_t)cols;
+    float*       bou = output + (size_t)row * (size_t)cols;
+    const float off = bin[0];
+
+    const float inv_n = 1.0f / (float)cols;
+    const float my    = s * inv_n;            // E[y]
+    const float mean  = off + my;             // E[x]
+    float var = q * inv_n - my * my;          // no cancellation: y is already centered
+    if (var < 0.0f) var = 0.0f;
+    const float rstd = rsqrtf(var + eps);
+
+    const long long start = (long long)c * chunk;
+    long long end = start + chunk;
+    if (end > cols) end = cols;
+
+    if (vec) {
+        const long long n4 = (end - start) >> 2;
+        const float4* pi = reinterpret_cast<const float4*>(bin + start);
+        const float4* pw = reinterpret_cast<const float4*>(weight + start);
+        const float4* pb = reinterpret_cast<const float4*>(bias + start);
+        float4*       po = reinterpret_cast<float4*>(bou + start);
+        #pragma unroll 4
+        for (long long i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 x = pi[i];
+            const float4 w = pw[i];
+            const float4 b = pb[i];
+            float4 y;
+            y.x = (x.x - mean) * rstd * w.x + b.x;
+            y.y = (x.y - mean) * rstd * w.y + b.y;
+            y.z = (x.z - mean) * rstd * w.z + b.z;
+            y.w = (x.w - mean) * rstd * w.w + b.w;
+            po[i] = y;
+        }
+    } else {
+        for (long long i = start + threadIdx.x; i < end; i += blockDim.x) {
+            const float x = bin[i];
+            bou[i] = (x - mean) * rstd * weight[i] + bias[i];
+        }
+    }
+}
+
+inline void launch_layernorm(const float* input, const float* weight, const float* bias, float* output,
+                             int rows, long long cols, float eps, cudaStream_t stream) {
+    using namespace ln_impl;
+    if (rows <= 0 || cols <= 0) return;
+
+    const int vec = (cols % 4 == 0) ? 1 : 0;
+    long long chunk = (cols < kTargetChunk) ? cols : kTargetChunk;
+    if (vec) chunk = (chunk + 3) & ~3LL;
+    int bpr = (int)((cols + chunk - 1) / chunk);
+    while ((long long)rows * (long long)bpr > kMaxBlocks) {
+        chunk <<= 1;
+        if (vec) chunk = (chunk + 3) & ~3LL;
+        bpr = (int)((cols + chunk - 1) / chunk);
+    }
+
+    const dim3 grid((unsigned)rows, (unsigned)bpr);
+    ln_partial_kernel<<<grid, kThreads, 0, stream>>>(input, 0, cols, chunk, bpr, vec);
+    layernorm_kernel<<<grid, kThreads, 0, stream>>>(input, weight, bias, output,
+                                                    0, cols, chunk, bpr, eps, vec);
+}

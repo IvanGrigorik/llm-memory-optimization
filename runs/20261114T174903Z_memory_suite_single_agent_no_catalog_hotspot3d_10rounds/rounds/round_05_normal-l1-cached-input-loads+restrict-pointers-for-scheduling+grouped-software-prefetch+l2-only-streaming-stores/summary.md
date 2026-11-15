@@ -1,0 +1,1 @@
+Same warp-shuffle/grouped-prefetch structure as the best round, but input now uses normal L1-cached loads (with __restrict__ pointers) instead of __ldg, to test whether the read-only path was hurting L1 reuse of N/S lines. Power stays L2-only and stores stay streaming. 6 blocks/SM.
