@@ -1,0 +1,407 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "complete",
+  "spec": {
+    "id": "memory_paged_attention",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/paged_attention",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "canonical_b64_h32_kv8_seed7",
+        "size": 64,
+        "seed": 7
+      },
+      {
+        "id": "tiny_b1_len1_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "mha_b3_h4_partial_pages_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "mqa_b2_h16_kv1_seed13",
+        "size": 2,
+        "seed": 13
+      },
+      {
+        "id": "long_b1_len65536_seed17",
+        "size": 65536,
+        "seed": 17
+      },
+      {
+        "id": "gqa_b8_h8_kv2_len2048_seed19",
+        "size": 8,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "canonical_b64_h32_kv8",
+        "size": 64,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "paged_attention_kernel",
+    "atol": 3e-05,
+    "rtol": 0.001,
+    "description": "Decode attention over a paged KV cache: 64 sequences x 32 query heads (8 KV heads, grouped-query), head dim 128, 16-token pages, context lengths random in [1, 16384] (~615K tokens, ~2.5 GB of FP16 K and V).",
+    "provenance": "Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite 2.",
+    "contract": {
+      "interface": "launch_paged_attention(const __half* q, const __half* k_cache, const __half* v_cache, const int* block_table, const int* seq_lens, float* out, int batch, int num_q_heads, int num_kv_heads, int max_pages_per_seq, float scale, cudaStream_t stream)",
+      "semantics": "For each sequence b and query head h, with kv = h / (num_q_heads / num_kv_heads) and L = seq_lens[b]: s_t = scale * dot(q[b][h], K_t), out[b][h] = sum_t softmax(s)_t * V_t over tokens t < L. Token t of sequence b lives in physical page p = block_table[b * max_pages_per_seq + t / 16], slot t % 16; K_t = k_cache[((p * 16 + t % 16) * num_kv_heads + kv) * 128 + d], same layout for V. q and out are [batch][num_q_heads][128]. scale = 1/sqrt(128).",
+      "dtype": "q, K and V are FP16, out is FP32. Use FP32 (or wider) softmax statistics and accumulation; FP16 probabilities in the P*V product are fine. Inputs must stay unchanged and every output must be written.",
+      "supported_sizes": "HEAD_DIM = 128 and PAGE_SIZE = 16 are fixed. Timed: batch 64, 32 query heads, 8 KV heads, lengths uniform in [1, 16384], max_pages_per_seq 1024. Correctness also covers batch 1 with length 1, batch 3 with 4 heads (MHA) and lengths 17, 1, 33, batch 2 with 16 query heads on 1 KV head (MQA) and lengths 16384, 5, batch 1 with one 65536-token sequence (max_pages_per_seq 4096), and batch 8 with 8/2 heads and lengths up to 2048. Lengths are read from seq_lens on the device; num_q_heads is a multiple of num_kv_heads.",
+      "observable_outputs": "Every output is compared with a double-precision CPU softmax: |out - ref| <= 3e-5 + 1e-3 * |ref|, out is NaN-filled first, and inputs must be unchanged. Physical pages are shuffled; block-table entries past a sequence's last page are -1, and slots past its length (and spare pages) hold K = 0, V = 1000, so reading them fails the check. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.",
+      "cache_policy": "The canonical K and V cache (~2.5 GB) is far above the 96 MiB L2.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_paged_attention on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define launch_paged_attention and paged_attention_kernel and include its own headers. launch_paged_attention may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.",
+      "restrictions": "Only kernel.cuh may change. Preserve the launch_paged_attention interface and the literal paged_attention_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions. Lengths and page placement differ between seeds."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_paged_attention.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "api_key_env": "DEEPINFRA_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 32768,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 3,
+        "initial_delay_seconds": 1,
+        "delay_step_seconds": 2,
+        "max_delay_seconds": 30
+      },
+      "input_cost_per_million": 0.098,
+      "output_cost_per_million": 0.294
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "profiler_guided",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": false
+    },
+    "method": "single_agent",
+    "agent_steps": {
+      "finder": 50,
+      "fixer": 50,
+      "single_agent": 150
+    },
+    "limits": {
+      "max_rounds": 10,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 10,
+      "batches": 5,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "904bdca59cb79d1001cd19f6f90101352fa9c470c534ccfb0606edb2b3f0c547"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_00/source",
+    "source_hash": "37555761c80892645f6136f89730b90459f1996015dc34d6627d45e40fac6ed5"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 11.655056,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_00/source",
+      "source_hash": "37555761c80892645f6136f89730b90459f1996015dc34d6627d45e40fac6ed5",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_split-kv-flash-decoding+warp-per-head-barrier-free+vectorized-16-byte-k-v-loads+gqa-group-k-v-reuse-in-block",
+      "strategies": [
+        "split-KV flash decoding",
+        "warp-per-head, barrier-free",
+        "vectorized 16-byte K/V loads",
+        "GQA-group K/V reuse in block"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Same split-KV design as the previous attempt, with the correctness bug fixed: the warp reduction in the leftover-token path is now executed by the fully converged warp (previously a shuffle sat inside a ternary, so only half the lanes participated in a full-mask __shfl_xor_sync). Each warp owns one (query head, KV split) and runs ~512 tokens with 16 lanes per token, 16-byte vector loads and a 4-shuffle reduction; the 4 warps of a block cover one GQA group so K/V is fetched once per SM. No __syncthreads in the main loop; a combine kernel merges per-split (m, l, acc) in FP32.",
+      "error": null,
+      "ms": 2.65803206,
+      "speedup_vs_baseline": 3.8990531024670942,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_01/attempt-2/source",
+      "source_hash": "a14801185f6775e494ee0b04497992ac2c4c162f631690673dff0e5eaadffbf6",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_01/attempt-2/build/kernel"
+    },
+    {
+      "round": 2,
+      "name": "round_02_split-kv-flash-decoding+8-warp-blocks-for-wider-contiguous-reads+vectorized-16-byte-k-v-loads+gqa-group-k-v-reuse-in-block",
+      "strategies": [
+        "split-KV flash decoding",
+        "8-warp blocks for wider contiguous reads",
+        "vectorized 16-byte K/V loads",
+        "GQA-group K/V reuse in block"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Same split-KV kernel, but blocks now hold 8 warps (two GQA groups) instead of 4. Registers per thread stay at 48, so occupancy is unchanged (5 blocks/SM = 40 warps), while each block now touches 512 contiguous bytes of K and V per token instead of 256, which should improve DRAM row-buffer locality and cut the number of blocks that exit immediately (grid 8192 instead of 16384). Expect a small gain if the remaining 6% DRAM headroom is caused by the 256 B / 2 KB strided pattern; no change in traffic or correctness behaviour.",
+      "error": null,
+      "ms": 2.65926409,
+      "speedup_vs_baseline": 3.8829930200727065,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_02/attempt-1/source",
+      "source_hash": "5b04ddc1f37c892acb59e0ea9499966ff93fa10876033a461357539f92635e0b",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_02/attempt-1/build/kernel"
+    },
+    {
+      "round": 3,
+      "name": "round_03_half-the-split-bookkeeping+split-kv-flash-decoding+warp-per-head-barrier-free+vectorized-16-byte-k-v-loads",
+      "strategies": [
+        "half the split bookkeeping",
+        "split-KV flash decoding",
+        "warp-per-head, barrier-free",
+        "vectorized 16-byte K/V loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Reverts to 4-warp blocks (round 1 was marginally fastest) and halves the split bookkeeping: PA_CHUNK 512 -> 1024 with MAX_SPLITS 16. That cuts partial writes from 18.8 MB to ~9 MB, the combine pass from ~31 us to ~17 us, and halves the number of DRAM read/write turnarounds, at the cost of coarser load balancing (~3 waves instead of 6). Everything else (16-lanes-per-token 16-byte vector loads, barrier-free warp reductions, GQA-group K/V sharing) is unchanged. Tests whether split overhead or tail balance dominates the remaining ~5%.",
+      "error": null,
+      "ms": 2.6733439,
+      "speedup_vs_baseline": 3.9058200854742258,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_03/attempt-1/source",
+      "source_hash": "a150d525d9ec2c3f426140ceaf9a60bb7221465ccdd5af8f7976131b09d9602d",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_03/attempt-1/build/kernel"
+    },
+    {
+      "round": 4,
+      "name": "round_04_two-splits-merged-in-shared-memory+half-the-partial-write-read-traffic+split-kv-flash-decoding+vectorized-16-byte-k-v-loads",
+      "strategies": [
+        "two splits merged in shared memory",
+        "half the partial write/read traffic",
+        "split-KV flash decoding",
+        "vectorized 16-byte K/V loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Keeps the best round-1 decomposition (512-token chunks, 4 query heads per GQA group, 16-lane-per-token 16-byte loads, barrier-free warp reductions) but puts two KV splits of the same head into one block (8 warps). The two splits are merged through 4 KB of shared memory, so only one partial per head per block is written: partial writes drop 17.8 -> 8.9 MB and the combine pass reads half as much. Per-warp work, occupancy (5 blocks/SM = 40 warps) and load balance are unchanged, so this should be a straight ~0.8% traffic reduction on top of round 1.",
+      "error": null,
+      "ms": 2.61529589,
+      "speedup_vs_baseline": 3.948512323016728,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_04/attempt-1/source",
+      "source_hash": "a350a981b62d40fb91720926ecabd35454116f790472a3af342b775e8b71e995",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_04/attempt-1/build/kernel"
+    },
+    {
+      "round": 5,
+      "name": "round_05_four-splits-merged-in-shared-memory+quarter-the-partial-traffic+split-kv-flash-decoding+vectorized-16-byte-k-v-loads",
+      "strategies": [
+        "four splits merged in shared memory",
+        "quarter the partial traffic",
+        "split-KV flash decoding",
+        "vectorized 16-byte K/V loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Extends round 4 by merging four KV splits of each head inside one 512-thread block (4 query heads x 4 splits) through 8 KB of shared memory. Partial writes drop from 8.9 MB to ~4.5 MB and the combine pass reads half as much, cutting both the DRAM write turnarounds and the second-kernel traffic. The trade-off is occupancy: 512-thread blocks with 48 registers give 2 blocks/SM = 32 warps instead of 40. Everything else (512-token chunks, 16-lane-per-token 16-byte loads, barrier-free warp reductions, GQA-group K/V sharing) is unchanged.",
+      "error": null,
+      "ms": 2.62302399,
+      "speedup_vs_baseline": 4.009473012864057,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_05/attempt-1/source",
+      "source_hash": "0896ce6aeed978ffdffaab6eee69832d3f37c7077e9c710da2423834ea2e1999",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_05/attempt-1/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_32-bit-addressing-in-the-hot-loop+two-splits-merged-in-shared-memory+split-kv-flash-decoding+vectorized-16-byte-k-v-loads",
+      "strategies": [
+        "32-bit addressing in the hot loop",
+        "two splits merged in shared memory",
+        "split-KV flash decoding",
+        "vectorized 16-byte K/V loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Returns to round 4's fastest shape (4 query heads x 2 KV splits, 256-thread blocks, 5 blocks/SM = 40 warps, shared-memory split merge) and leans out the hot loop: every offset is a 32-bit unsigned instead of 64-bit pointer arithmetic (K/V offsets stay far inside 2^32 half elements). That frees address registers and a few integer instructions per iteration; if the register count drops to 42 the occupancy rises from 5 to 6 blocks/SM. Traffic, tile sizes and numerics are identical to round 4.",
+      "error": null,
+      "ms": 2.61427212,
+      "speedup_vs_baseline": 4.064011534499324,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_06/attempt-2/source",
+      "source_hash": "b36067df274ae4589bc04acd6c44d5a5146f8ad4c204b3e51c7b2fbb9c33f00d",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_06/attempt-2/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_sector-aligned-partials+single-pass-online-combine+two-splits-merged-in-shared-memory+split-kv-flash-decoding",
+      "strategies": [
+        "sector-aligned partials",
+        "single-pass online combine",
+        "two splits merged in shared memory",
+        "split-KV flash decoding"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Same fastest shape as round 6 (4 query heads x 2 KV splits, 256-thread blocks, 40 warps/SM, shared-memory split merge, 32-bit addressing), plus two trims to the bookkeeping: the partial stride goes from 132 to 136 floats so every partial occupies exactly 17 DRAM sectors (the 528-byte stride wasted ~3% of each write, visible as 11.8 MB of DRAM writes for 9.9 MB of useful data), and the combine kernel now merges the per-slot partials in a single online-softmax pass instead of a max pass followed by a weighted-sum pass, halving its loop iterations. Expected: ~0.2% off the 18 us second pass.",
+      "error": null,
+      "ms": 2.61017609,
+      "speedup_vs_baseline": 4.036877105866065,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_07/attempt-1/source",
+      "source_hash": "cfc206982775f5491f9cc23596323c11177c6b0469a362c618fff36cbeb45284",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_07/attempt-1/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_448-token-chunks-for-finer-balance+sector-aligned-partials+single-pass-online-combine+two-splits-merged-in-shared-memory",
+      "strategies": [
+        "448-token chunks for finer balance",
+        "sector-aligned partials",
+        "single-pass online combine",
+        "two splits merged in shared memory"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Identical to round 7 (4 query heads x 2 KV splits, 256-thread blocks, 40 warps/SM, shared-memory split merge, 32-bit addressing, sector-aligned partials, single-pass combine) except the split target drops from 512 to 448 tokens. Chunk 1024 cost 1% versus 512, so this probes one step further in the direction that helped: about 20% more splits (partial traffic 9 -> 11 MB, only 0.4% of the stream) in exchange for a finer scheduling granularity in the drain phase, where DRAM utilisation currently dips.",
+      "error": null,
+      "ms": 2.644880055,
+      "speedup_vs_baseline": 3.938664791360454,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "1681ce71fb759354b371ecf70108dfcf60ec6e6bfad16f7d47ad340a53b126ad",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_block-uniform-early-out-for-idle-blocks+sector-aligned-partials+single-pass-online-combine+two-splits-merged-in-shared-memory",
+      "strategies": [
+        "block-uniform early-out for idle blocks",
+        "sector-aligned partials",
+        "single-pass online combine",
+        "two splits merged in shared memory"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Restores the confirmed-optimal 512-token chunk (448 measured 2.6449 ms vs 2.6102, so finer splits only add partial writes) and adds a block-uniform early out: about 48% of the 8192 launched blocks own no KV split because nsplit is data dependent, and they previously still staged 4 KB of shared memory and hit the barrier before exiting. They now return immediately after reading seq_lens, which is safe because the predicate depends only on blockIdx and nsplit. Otherwise identical to round 7: 4 heads x 2 splits per 256-thread block, 40 warps/SM, 32-bit addressing, sector-aligned partials, single-pass combine.",
+      "error": null,
+      "ms": 2.6111839999999997,
+      "speedup_vs_baseline": 4.144339081428195,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "fb25e89282e5fa5e4f4085aab78489d1ea511afad4d3a0ebaae39341da2f36bc",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_09/attempt-1/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_two-pairs-per-combine-block+block-uniform-early-out-for-idle-blocks+two-splits-merged-in-shared-memory+split-kv-flash-decoding",
+      "strategies": [
+        "two pairs per combine block",
+        "block-uniform early-out for idle blocks",
+        "two splits merged in shared memory",
+        "split-KV flash decoding"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Final version: keeps the round-9 configuration that measured best (512-token chunks, 4 query heads x 2 KV splits per 256-thread block, 40 warps/SM, 16-lane-per-token 16-byte loads, barrier-free main loop, shared-memory split merge, sector-aligned partials, block-uniform early out) and only reshapes the second pass: the combine kernel now handles two (b,h) pairs per 256-thread block, halving its block count and launch overhead while keeping identical coalescing and numerics. The main kernel is already at 95.1% of DRAM peak with exactly 1.0x KV traffic, so this targets the remaining ~18 us merge pass.",
+      "error": null,
+      "ms": 2.61120009,
+      "speedup_vs_baseline": 4.055263225730051,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_10/attempt-1/source",
+      "source_hash": "eee5e204e855dee3f22d10a0c0b1b59acbaba15d8984c187d1189f37870739b5",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_single_agent_no_catalog_10rounds/internal/rounds/round_10/attempt-1/build/kernel"
+    }
+  ],
+  "best": 9,
+  "round": 10,
+  "usage": {
+    "llm_calls": 15,
+    "gpu_invocations": 464,
+    "cost_usd": 0.22472615199999996,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 1831.4190017729998,
+    "input_tokens": 1728503,
+    "output_tokens": 188207,
+    "reasoning_tokens": 133373,
+    "reasoning_tokens_reported_responses": 15,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "device": {
+    "sm_clock_khz": 2505000.0,
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "memory_bus_width_bits": 384.0,
+    "l2_cache_bytes": 100663296.0,
+    "blocks_per_sm_max": 24.0,
+    "registers_per_sm": 65536.0,
+    "registers_per_thread_max": 255.0,
+    "shared_memory_per_block_bytes": 49152.0,
+    "shared_memory_per_block_optin_bytes": 101376.0,
+    "shared_memory_per_sm_bytes": 102400.0,
+    "threads_per_block_max": 1024.0,
+    "threads_per_sm_max": 1536.0,
+    "memory_clock_khz": 10001000.0,
+    "sm_count": 142.0,
+    "warp_size": 32.0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 10 optimization rounds"
+}

@@ -1,0 +1,1 @@
+Round-7 algorithm with the per-block overheads trimmed: 1420 blocks (exactly two waves at 5 blocks/SM) so each block covers ~2950 rows, halving the number of cache flushes (each flush re-writes 512 B per slot through L2/DRAM) and doubling the rows each shared cache observes, which lifts duplicate capture. Cache grows to 37 slots, still 5 blocks/SM at 20.3 KB.

@@ -220,6 +220,51 @@ CONFIG_ROOT=configs/gemm_shapes/haiku LABEL=_haiku SHAPES="mlp_prefill wide_k256
 
 These are comparisons with cuBLAS's FP32-output path; its FP16-output kernels may be faster.
 
+### Memory suite 2
+
+Five memory-bound kernels, each with a naive CUDA baseline and a PyTorch version (`torch_version.py`, eager and `torch.compile`). Drivers are in `benchmarks/memory/<name>/` and manifests in `benchmarks/manifests/memory_<name>.yaml`.
+
+| Name | Timed shape | Baseline |
+|---|---|---|
+| `spmv` | CSR 16M × 16M, ~136M nonzeros, power-law rows | one thread per row |
+| `paged_attention` | decode, batch 64, 32 / 8 heads, dim 128, 16-token pages, lengths 1–16k | one block per head, re-reads KV per query head |
+| `scan` | inclusive uint32 prefix sum, 2^28 values | textbook Blelloch, 3 passes |
+| `scatter_add` | 4M × 128 floats into 1M rows, Zipf indices | one float `atomicAdd` per element |
+| `w4a16_gemv` | m=4, n=57344, k=16384, int4 weights, group 128 | one thread per output |
+
+- **Correctness:** every output against a CPU reference. Inputs are chosen so float32 sums are exact, so all but paged attention are checked bit-exactly. There are 5 edge cases per benchmark, the sanitizer is on, and held-out seeds are used.
+- **Comparison:** `python3 scripts/memory_suite2_compare.py --runs runs/*_memory_suite2_*_10rounds` writes `best/torch_comparison.json`. It re-times the baseline, the best round and both PyTorch versions (30-sample medians).
+
+```bash
+SUITE=memory_suite2 CONFIG_ROOT=configs/memory_suite2 scripts/run_gemm_shapes.sh 0                     # DeepSeek
+SUITE=memory_suite2 CONFIG_ROOT=configs/memory_suite2/haiku LABEL=_haiku scripts/run_gemm_shapes.sh 1  # Haiku 5.5
+```
+
+Best round, RTX 6000 Ada. "vs baseline" is the controller's paired timing. The torch columns use the post-run re-timing (up to ~10% different), so they don't divide exactly.
+
+| Benchmark | Model | vs baseline: Two agents | Single + catalog | Single, no catalog | vs torch.compile: Two agents | Single + catalog | Single, no catalog | vs eager: Two agents | Single + catalog | Single, no catalog |
+|---|---|---|---|---|---|---|---|---|---|---|
+| w4a16_gemv | DeepSeek | 18.80× | 18.95× | 18.62× | 9.12× | 9.14× | 8.96× | 75.95× | 76.10× | 74.59× |
+| | Haiku | 18.91× | 18.30× | 19.18× | 9.24× | 8.82× | 9.26× | 76.96× | 73.49× | 77.11× |
+| paged_attention | DeepSeek | 3.94× | 4.24× | 4.14× | 8.53× | 8.59× | 8.55× | 18.30× | 18.42× | 18.35× |
+| | Haiku | 4.21× | 4.56× | 4.35× | 8.45× | 8.81× | 8.44× | 18.12× | 18.91× | 18.11× |
+| scan | DeepSeek | 2.18× | 2.23× | 2.23× | 0.95× | 0.97× | 0.97× | 1.00× | 1.02× | 1.02× |
+| | Haiku | 2.27× | 2.28× | 2.27× | 0.99× | 0.96× | 0.99× | 1.04× | 1.02× | 1.04× |
+| spmv | DeepSeek | 2.21× | 2.06× | 2.00× | 1.05× | 0.98× | 0.97× | 1.05× | 0.98× | 0.96× |
+| | Haiku | 2.00× | 2.01× | 2.05× | 0.95× | 0.96× | 0.99× | 0.95× | 0.96× | 0.99× |
+| scatter_add | DeepSeek | 1.26× | 1.29× | 1.32× | 1.26× | 1.29× | 1.30× | 3.31× | 3.40× | 3.42× |
+| | Haiku | 1.37× | 1.41× | 1.37× | 1.37× | 1.42× | 1.31× | 3.62× | 3.74× | 3.46× |
+
+| Benchmark | PyTorch version | eager (ms) | torch.compile (ms) |
+|---|---|---|---|
+| w4a16_gemv | unpack int4 to FP16, `torch.mm` with FP32 output | 41.69 | 5.01 |
+| paged_attention | gather K/V through the block table, pad, FP32 masked softmax | 47.90 | 22.33 |
+| scan | `torch.cumsum(dtype=int32)` (CUB) | 2.69 | 2.54 |
+| spmv | CSR tensor `@ x` (cuSPARSE) | 3.00 | 3.01 |
+| scatter_add | `zeros().index_add_()` | 12.57 | 4.77 |
+
+The methods are within a few percent of each other everywhere. Four of the five end near the DRAM limit: paged attention ~100%, GEMV 93%, scan 87%, scatter-add ~80%.
+
 ## Other benchmarks
 
 KernelBench level-1 adapters at their original shapes, each with a PyTorch reference checker in `.venv-kernelbench`:
@@ -266,7 +311,8 @@ runs/<run>/
 │   ├── source/                     # Full source of the fastest correct round
 │   ├── changes.diff                # Its changes against round 0
 │   ├── round.txt                   # Which round it is
-│   └── gemm_comparison.json        # GEMM suite only: vs cuBLAS / torch.compile
+│   ├── gemm_comparison.json        # GEMM suite only: vs cuBLAS / torch.compile
+│   └── torch_comparison.json       # Memory suite 2 only: vs PyTorch eager / torch.compile
 └── internal/
     ├── checkpoint.json             # Resume state and consumed budgets
     ├── events.jsonl                # llm_response, llm_request_failed, llm_retry, round events

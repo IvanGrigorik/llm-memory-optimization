@@ -1,0 +1,296 @@
+// Scatter-add rewritten as: histogram -> prefix sum -> bucket (counting sort) -> one reduction pass per table row.
+// Every table row is written exactly once (no table memset, no float atomics except a few for hot rows).
+#pragma once
+#include <cuda_runtime.h>
+#include <cstddef>
+#include <cstdint>
+
+constexpr int SA_DIM = 128;          // row width in floats
+constexpr int SA_CHUNK = 2048;       // rows of grad per hot chunk
+constexpr int SA_BLOCK = 256;        // 8 warps / block for reduce kernels
+constexpr int SA_SCAN_BLOCK = 1024;
+constexpr int SA_SCAN_TILE = SA_SCAN_BLOCK * 4;
+
+// ---------------------------------------------------------------- fallback
+__global__ void sa_atomic_fallback_kernel(const float* __restrict__ grad, const int* __restrict__ index,
+                                          float* __restrict__ table, long long n) {
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n * SA_DIM; i += stride) {
+        long long row = i / SA_DIM;
+        int d = (int)(i - row * SA_DIM);
+        atomicAdd(&table[(size_t)index[row] * SA_DIM + d], grad[i]);
+    }
+}
+
+// ---------------------------------------------------------------- 1: histogram of row ids
+__global__ void sa_count_kernel(const int* __restrict__ index, int* __restrict__ counts, long long n) {
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
+        atomicAdd(&counts[index[i]], 1);
+}
+
+// ---------------------------------------------------------------- 2a: per-block sums of counts
+__global__ void sa_scan_blocks_kernel(const int* __restrict__ counts, int* __restrict__ block_sums, int num_rows) {
+    const int t = threadIdx.x, bd = blockDim.x;
+    const int base = blockIdx.x * (bd * 4);
+    int s = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int i = base + k * bd + t;
+        if (i < num_rows) s += counts[i];
+    }
+    __shared__ int sh[SA_SCAN_BLOCK / 32];
+    int lane = t & 31, wid = t >> 5;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+    if (lane == 0) sh[wid] = s;
+    __syncthreads();
+    if (wid == 0) {
+        int nw = bd >> 5;
+        int v = (lane < nw) ? sh[lane] : 0;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (lane == 0) block_sums[blockIdx.x] = v;
+    }
+}
+
+// ---------------------------------------------------------------- 2b: exclusive scan of block sums (single block)
+__global__ void sa_scan_sums_kernel(int* __restrict__ block_sums, int nblocks) {
+    __shared__ int tmp[SA_SCAN_BLOCK];
+    __shared__ int carry;
+    const int t = threadIdx.x;
+    if (t == 0) carry = 0;
+    __syncthreads();
+    for (int base = 0; base < nblocks; base += SA_SCAN_BLOCK) {
+        int idx = base + t;
+        int v = (idx < nblocks) ? block_sums[idx] : 0;
+        tmp[t] = v;
+        __syncthreads();
+        for (int o = 1; o < SA_SCAN_BLOCK; o <<= 1) {
+            int x = (t >= o) ? tmp[t - o] : 0;
+            __syncthreads();
+            tmp[t] += x;
+            __syncthreads();
+        }
+        if (idx < nblocks) block_sums[idx] = tmp[t] - v + carry;
+        __syncthreads();
+        if (t == 0) carry += tmp[SA_SCAN_BLOCK - 1];
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------- 2c: final scan -> starts[] and cursor[]
+__global__ void sa_scan_final_kernel(const int* __restrict__ counts, int* __restrict__ starts,
+                                     int* __restrict__ cursor, const int* __restrict__ block_sums,
+                                     int num_rows, long long n) {
+    const int t = threadIdx.x, bd = blockDim.x;
+    const int base = blockIdx.x * (bd * 4);
+    int i0 = base + t, i1 = i0 + bd, i2 = i1 + bd, i3 = i2 + bd;
+    int c0 = (i0 < num_rows) ? counts[i0] : 0;
+    int c1 = (i1 < num_rows) ? counts[i1] : 0;
+    int c2 = (i2 < num_rows) ? counts[i2] : 0;
+    int c3 = (i3 < num_rows) ? counts[i3] : 0;
+    int s = c0 + c1 + c2 + c3;
+    __shared__ int tmp[SA_SCAN_BLOCK];
+    tmp[t] = s;
+    __syncthreads();
+    for (int o = 1; o < SA_SCAN_BLOCK; o <<= 1) {
+        int x = (t >= o) ? tmp[t - o] : 0;
+        __syncthreads();
+        tmp[t] += x;
+        __syncthreads();
+    }
+    int off = tmp[t] - s + block_sums[blockIdx.x];
+    if (i0 < num_rows) { starts[i0] = off; cursor[i0] = off; } off += c0;
+    if (i1 < num_rows) { starts[i1] = off; cursor[i1] = off; } off += c1;
+    if (i2 < num_rows) { starts[i2] = off; cursor[i2] = off; } off += c2;
+    if (i3 < num_rows) { starts[i3] = off; cursor[i3] = off; }
+    if (blockIdx.x == 0 && t == 0) starts[num_rows] = (int)n;
+}
+
+// ---------------------------------------------------------------- 3: bucket the row ids
+__global__ void sa_scatter_kernel(const int* __restrict__ index, int* __restrict__ cursor,
+                                  int* __restrict__ sorted, long long n) {
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        int pos = atomicAdd(&cursor[index[i]], 1);
+        sorted[pos] = (int)i;
+    }
+}
+
+// ---------------------------------------------------------------- 4: list + zero the hot rows
+__global__ void sa_hotlist_kernel(const int* __restrict__ starts, int num_rows, int* __restrict__ hot_rows,
+                                  int* __restrict__ num_hot, float* __restrict__ table) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarp = blockDim.x >> 5;
+    for (int r = blockIdx.x * nwarp + wid; r < num_rows; r += gridDim.x * nwarp) {
+        if (starts[r + 1] - starts[r] > SA_CHUNK) {
+            int h = 0;
+            if (lane == 0) h = atomicAdd(num_hot, 1);
+            h = __shfl_sync(0xffffffffu, h, 0);
+            if (lane == 0) hot_rows[h] = r;
+            reinterpret_cast<float4*>(table)[(size_t)r * (SA_DIM / 4) + lane] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 5: main kernel: cold rows, final write
+__global__ void scatter_add_kernel(const int* __restrict__ starts, const int* __restrict__ sorted,
+                                   const float* __restrict__ grad, float* __restrict__ table, int num_rows) {
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarp = blockDim.x >> 5;
+    const float4* g4 = reinterpret_cast<const float4*>(grad);
+    float4* t4 = reinterpret_cast<float4*>(table);
+    for (int r = blockIdx.x * nwarp + wid; r < num_rows; r += gridDim.x * nwarp) {
+        int lo = starts[r], hi = starts[r + 1];
+        if (hi - lo > SA_CHUNK) continue;   // hot: handled elsewhere
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+        int k = lo;
+        for (; k + 3 < hi; k += 4) {
+            float4 a = g4[(size_t)sorted[k] * (SA_DIM / 4) + lane];
+            float4 b = g4[(size_t)sorted[k + 1] * (SA_DIM / 4) + lane];
+            float4 c = g4[(size_t)sorted[k + 2] * (SA_DIM / 4) + lane];
+            float4 d = g4[(size_t)sorted[k + 3] * (SA_DIM / 4) + lane];
+            acc.x += a.x + b.x + c.x + d.x;
+            acc.y += a.y + b.y + c.y + d.y;
+            acc.z += a.z + b.z + c.z + d.z;
+            acc.w += a.w + b.w + c.w + d.w;
+        }
+        for (; k < hi; ++k) {
+            float4 a = g4[(size_t)sorted[k] * (SA_DIM / 4) + lane];
+            acc.x += a.x; acc.y += a.y; acc.z += a.z; acc.w += a.w;
+        }
+        t4[(size_t)r * (SA_DIM / 4) + lane] = acc;
+    }
+}
+
+// ---------------------------------------------------------------- 6: hot rows, chunked reduce + atomics
+__global__ void sa_reduce_hot_kernel(const int* __restrict__ starts, const int* __restrict__ sorted,
+                                     const float* __restrict__ grad, float* __restrict__ table,
+                                     const int* __restrict__ hot_rows, const int* __restrict__ num_hot) {
+    __shared__ float sm[SA_BLOCK / 32][SA_DIM];
+    const int nh = *num_hot;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarp = blockDim.x >> 5;
+    const float4* g4 = reinterpret_cast<const float4*>(grad);
+    for (int h = blockIdx.y; h < nh; h += gridDim.y) {
+        const int r = hot_rows[h];
+        const int lo = starts[r], hi = starts[r + 1];
+        const int nchunks = (hi - lo + SA_CHUNK - 1) / SA_CHUNK;
+        float* trow = table + (size_t)r * SA_DIM;
+        for (int j = blockIdx.x; j < nchunks; j += gridDim.x) {
+            int a = lo + j * SA_CHUNK;
+            int b = hi;
+            if (a + SA_CHUNK < b) b = a + SA_CHUNK;
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            int k = a + wid;
+            for (; k + nwarp < b; k += 2 * nwarp) {
+                float4 x = g4[(size_t)sorted[k] * (SA_DIM / 4) + lane];
+                float4 y = g4[(size_t)sorted[k + nwarp] * (SA_DIM / 4) + lane];
+                acc.x += x.x + y.x; acc.y += x.y + y.y; acc.z += x.z + y.z; acc.w += x.w + y.w;
+            }
+            for (; k < b; k += nwarp) {
+                float4 x = g4[(size_t)sorted[k] * (SA_DIM / 4) + lane];
+                acc.x += x.x; acc.y += x.y; acc.z += x.z; acc.w += x.w;
+            }
+            sm[wid][lane * 4 + 0] = acc.x;
+            sm[wid][lane * 4 + 1] = acc.y;
+            sm[wid][lane * 4 + 2] = acc.z;
+            sm[wid][lane * 4 + 3] = acc.w;
+            __syncthreads();
+            if (threadIdx.x < 32) {
+                int d = threadIdx.x * 4;
+                float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+                #pragma unroll
+                for (int w = 0; w < SA_BLOCK / 32; ++w) {
+                    s0 += sm[w][d + 0]; s1 += sm[w][d + 1]; s2 += sm[w][d + 2]; s3 += sm[w][d + 3];
+                }
+                atomicAdd(trow + d + 0, s0); atomicAdd(trow + d + 1, s1);
+                atomicAdd(trow + d + 2, s2); atomicAdd(trow + d + 3, s3);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- host side
+static int* g_sa_scratch = nullptr;
+static size_t g_sa_cap = 0;
+
+inline void launch_scatter_add(const float* grad, const int* index, float* table, long long n, int num_rows,
+                               cudaStream_t stream) {
+    if (num_rows <= 0) return;
+
+    const bool aligned = ((reinterpret_cast<uintptr_t>(grad) | reinterpret_cast<uintptr_t>(table)) & 15u) == 0u;
+    if (!aligned) {  // safety net for unaligned inputs
+        cudaMemsetAsync(table, 0, (size_t)num_rows * SA_DIM * sizeof(float), stream);
+        long long total = n * SA_DIM;
+        long long g = (total + 255) / 256;
+        unsigned grid = (unsigned)(g > 262144 ? 262144 : (g < 1 ? 1 : g));
+        sa_atomic_fallback_kernel<<<grid, 256, 0, stream>>>(grad, index, table, n);
+        return;
+    }
+
+    const size_t nrows1 = (size_t)num_rows + 1;
+    const size_t nscan = (nrows1 + SA_SCAN_TILE - 1) / SA_SCAN_TILE;
+    const size_t max_hot = (size_t)(n / (SA_CHUNK + 1)) + 2;
+    const size_t nint = nrows1 /*counts*/ + nrows1 /*starts*/ + nrows1 /*cursor*/ +
+                        (size_t)n /*sorted*/ + max_hot /*hot_rows*/ + 1 /*num_hot*/ + nscan /*block_sums*/;
+
+    if (nint > g_sa_cap) {
+        if (g_sa_scratch) { cudaFree(g_sa_scratch); g_sa_scratch = nullptr; g_sa_cap = 0; }
+        size_t want = nint + (nint >> 2) + 4096;
+        void* p = nullptr;
+        if (cudaMalloc(&p, want * sizeof(int)) == cudaSuccess && p != nullptr) {
+            g_sa_scratch = reinterpret_cast<int*>(p);
+            g_sa_cap = want;
+        } else {
+            cudaMemsetAsync(table, 0, (size_t)num_rows * SA_DIM * sizeof(float), stream);
+            long long total = n * SA_DIM;
+            long long g = (total + 255) / 256;
+            unsigned grid = (unsigned)(g > 262144 ? 262144 : (g < 1 ? 1 : g));
+            sa_atomic_fallback_kernel<<<grid, 256, 0, stream>>>(grad, index, table, n);
+            return;
+        }
+    }
+
+    int* counts = g_sa_scratch;
+    int* starts = counts + nrows1;
+    int* cursor = starts + nrows1;
+    int* sorted = cursor + nrows1;
+    int* hot_rows = sorted + (size_t)n;
+    int* num_hot = hot_rows + max_hot;
+    int* block_sums = num_hot + 1;
+
+    cudaMemsetAsync(counts, 0, nrows1 * sizeof(int), stream);
+    cudaMemsetAsync(num_hot, 0, sizeof(int), stream);
+
+    if (n > 0) {
+        long long cg = (n + 255) / 256;
+        unsigned cgrid = (unsigned)(cg > 65535 ? 65535 : cg);
+        sa_count_kernel<<<cgrid, 256, 0, stream>>>(index, counts, n);
+    }
+
+    sa_scan_blocks_kernel<<<(unsigned)nscan, SA_SCAN_BLOCK, 0, stream>>>(counts, block_sums, num_rows);
+    sa_scan_sums_kernel<<<1, SA_SCAN_BLOCK, 0, stream>>>(block_sums, (int)nscan);
+    sa_scan_final_kernel<<<(unsigned)nscan, SA_SCAN_BLOCK, 0, stream>>>(counts, starts, cursor, block_sums,
+                                                                       num_rows, n);
+
+    if (n > 0) {
+        long long sg = (n + 255) / 256;
+        unsigned sgrid = (unsigned)(sg > 65535 ? 65535 : sg);
+        sa_scatter_kernel<<<sgrid, 256, 0, stream>>>(index, cursor, sorted, n);
+    }
+
+    {
+        long long hg = ((long long)num_rows + SA_BLOCK / 32 - 1) / (SA_BLOCK / 32);
+        unsigned hgrid = (unsigned)(hg > 65535 ? 65535 : hg);
+        sa_hotlist_kernel<<<hgrid, SA_BLOCK, 0, stream>>>(starts, num_rows, hot_rows, num_hot, table);
+    }
+
+    {
+        long long rg = ((long long)num_rows + SA_BLOCK / 32 - 1) / (SA_BLOCK / 32);
+        unsigned rgrid = (unsigned)(rg > 65535 ? 65535 : rg);
+        scatter_add_kernel<<<rgrid, SA_BLOCK, 0, stream>>>(starts, sorted, grad, table, num_rows);
+    }
+
+    if (n > 0)
+        sa_reduce_hot_kernel<<<dim3(256, 32), SA_BLOCK, 0, stream>>>(starts, sorted, grad, table, hot_rows, num_hot);
+}

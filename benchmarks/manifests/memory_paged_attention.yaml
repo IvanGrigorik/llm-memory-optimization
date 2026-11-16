@@ -1,0 +1,87 @@
+id: memory_paged_attention
+description: 'Decode attention over a paged KV cache: 64 sequences x 32 query heads (8 KV heads, grouped-query), head dim
+  128, 16-token pages, context lengths random in [1, 16384] (~615K tokens, ~2.5 GB of FP16 K and V).'
+provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite 2.
+source_dir: ../memory/paged_attention
+editable_paths:
+- kernel.cuh
+kernel_name: paged_attention_kernel
+build:
+- nvcc
+- -O3
+- -lineinfo
+- -std=c++17
+- -arch={cuda_arch}
+- -Xcompiler
+- -fopenmp
+- '{source_dir}/driver.cu'
+- -o
+- '{binary}'
+run:
+- '{binary}'
+- --mode
+- '{mode}'
+- --size
+- '{size}'
+- --seed
+- '{seed}'
+- --warmups
+- '{warmups}'
+- --samples
+- '{samples}'
+atol: 3.0e-05
+rtol: 0.001
+correctness_cases:
+- id: canonical_b64_h32_kv8_seed7
+  size: 64
+  seed: 7
+- id: tiny_b1_len1_seed5
+  size: 1
+  seed: 5
+- id: mha_b3_h4_partial_pages_seed11
+  size: 3
+  seed: 11
+- id: mqa_b2_h16_kv1_seed13
+  size: 2
+  seed: 13
+- id: long_b1_len65536_seed17
+  size: 65536
+  seed: 17
+- id: gqa_b8_h8_kv2_len2048_seed19
+  size: 8
+  seed: 19
+performance_cases:
+- id: canonical_b64_h32_kv8
+  size: 64
+  seed: 23
+contract:
+  interface: launch_paged_attention(const __half* q, const __half* k_cache, const __half* v_cache, const int* block_table,
+    const int* seq_lens, float* out, int batch, int num_q_heads, int num_kv_heads, int max_pages_per_seq, float scale, cudaStream_t
+    stream)
+  semantics: 'For each sequence b and query head h, with kv = h / (num_q_heads / num_kv_heads) and L = seq_lens[b]: s_t =
+    scale * dot(q[b][h], K_t), out[b][h] = sum_t softmax(s)_t * V_t over tokens t < L. Token t of sequence b lives in physical
+    page p = block_table[b * max_pages_per_seq + t / 16], slot t % 16; K_t = k_cache[((p * 16 + t % 16) * num_kv_heads + kv)
+    * 128 + d], same layout for V. q and out are [batch][num_q_heads][128]. scale = 1/sqrt(128).'
+  dtype: q, K and V are FP16, out is FP32. Use FP32 (or wider) softmax statistics and accumulation; FP16 probabilities in
+    the P*V product are fine. Inputs must stay unchanged and every output must be written.
+  supported_sizes: 'HEAD_DIM = 128 and PAGE_SIZE = 16 are fixed. Timed: batch 64, 32 query heads, 8 KV heads, lengths uniform
+    in [1, 16384], max_pages_per_seq 1024. Correctness also covers batch 1 with length 1, batch 3 with 4 heads (MHA) and lengths
+    17, 1, 33, batch 2 with 16 query heads on 1 KV head (MQA) and lengths 16384, 5, batch 1 with one 65536-token sequence
+    (max_pages_per_seq 4096), and batch 8 with 8/2 heads and lengths up to 2048. Lengths are read from seq_lens on the device;
+    num_q_heads is a multiple of num_kv_heads.'
+  observable_outputs: 'Every output is compared with a double-precision CPU softmax: |out - ref| <= 3e-5 + 1e-3 * |ref|, out
+    is NaN-filled first, and inputs must be unchanged. Physical pages are shuffled; block-table entries past a sequence''s
+    last page are -1, and slots past its length (and spare pages) hold K = 0, V = 1000, so reading them fails the check. A
+    2048-value sample is also compared with the baseline kernel.'
+  timing: CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round
+    0). Allocation and input generation are excluded.
+  cache_policy: The canonical K and V cache (~2.5 GB) is far above the 96 MiB L2.
+  build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_paged_attention on a non-default
+    stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler
+    -fopenmp driver.cu (OpenMP is for the driver''s CPU reference), with no -rdc or extra library. kernel.cuh must define
+    launch_paged_attention and paged_attention_kernel and include its own headers. launch_paged_attention may launch several
+    kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.'
+  restrictions: Only kernel.cuh may change. Preserve the launch_paged_attention interface and the literal paged_attention_kernel
+    name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the
+    driver, shapes, distributions, timing or checks, do not cache results between calls, and do not special-case particular
+    input values or distributions. Lengths and page placement differ between seeds.

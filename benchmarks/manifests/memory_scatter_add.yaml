@@ -1,0 +1,81 @@
+id: memory_scatter_add
+description: 'Scatter-add with duplicate indices (embedding-bag backward): 4194304 rows of 128 float32 (2 GiB of grad) added
+  into a 1048576 x 128 table (512 MiB) by Zipf(1.1)-distributed indices; the hottest row receives ~517K rows.'
+provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite 2.
+source_dir: ../memory/scatter_add
+editable_paths:
+- kernel.cuh
+kernel_name: scatter_add_kernel
+build:
+- nvcc
+- -O3
+- -lineinfo
+- -std=c++17
+- -arch={cuda_arch}
+- -Xcompiler
+- -fopenmp
+- '{source_dir}/driver.cu'
+- -o
+- '{binary}'
+run:
+- '{binary}'
+- --mode
+- '{mode}'
+- --size
+- '{size}'
+- --seed
+- '{seed}'
+- --warmups
+- '{warmups}'
+- --samples
+- '{samples}'
+atol: 0.0
+rtol: 0.0
+correctness_cases:
+- id: canonical_4M_into_1M_zipf_seed7
+  size: 4194304
+  seed: 7
+- id: tiny_1_into_1_seed5
+  size: 1
+  seed: 5
+- id: uniform_1000_into_7_seed11
+  size: 1000
+  seed: 11
+- id: constant_1M_into_one_of_100_seed13
+  size: 1048576
+  seed: 13
+- id: uniform_1M_into_4M_seed17
+  size: 1000000
+  seed: 17
+- id: zipf_100003_into_5000_seed19
+  size: 100003
+  seed: 19
+performance_cases:
+- id: canonical_4M_into_1M_zipf
+  size: 4194304
+  seed: 23
+contract:
+  interface: launch_scatter_add(const float* grad, const int* index, float* table, long long n, int num_rows, cudaStream_t
+    stream)
+  semantics: 'grad is [n][128], index has n entries in [0, num_rows), table is [num_rows][128]. table[r][d] = sum of grad[i][d]
+    over every i with index[i] == r; rows that no index hits are 0. table starts with garbage: the launch must clear it and
+    recompute it on every call.'
+  dtype: float32 grad and table, int32 index. Values are chosen so float32 sums are exact in any order. Inputs must stay unchanged.
+  supported_sizes: 'The row width 128 is fixed. Timed: n = 4194304 into 1048576 rows, Zipf(1.1) ranks mapped to rows by a
+    fixed permutation (hot rows are not adjacent). Correctness also covers 1 into 1, 1000 uniform into 7, 1048576 all into
+    one row of 100, 1000000 uniform into 4000000 (most rows empty) and 100003 Zipf into 5000. size selects the workload from
+    the driver''s fixed table; n and num_rows are passed at run time and are arbitrary.'
+  observable_outputs: Every table element is compared exactly with a CPU sum after two back-to-back launches (the second must
+    not add to the first), and inputs must be unchanged. A 2048-value sample is also compared with the baseline kernel.
+  timing: CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round
+    0). Allocation and input generation are excluded. The table clear is inside the timed launch.
+  cache_policy: Canonical grad (2 GiB) and table (512 MiB) are far above the 96 MiB L2.
+  build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_scatter_add on a non-default
+    stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler
+    -fopenmp driver.cu (OpenMP is for the driver''s CPU reference), with no -rdc or extra library. kernel.cuh must define
+    launch_scatter_add and scatter_add_kernel and include its own headers. launch_scatter_add may launch several kernels and
+    use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.'
+  restrictions: Only kernel.cuh may change. Preserve the launch_scatter_add interface and the literal scatter_add_kernel name
+    of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver,
+    shapes, distributions, timing or checks, do not cache results between calls, and do not special-case particular input
+    values or distributions. The index distribution differs between cases and seeds; do not assume it.

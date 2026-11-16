@@ -1,0 +1,1 @@
+Fixed the B-operand fragment layout: mma.m16n8k16 needs B in column-major register order (two consecutive k of one n column), so B is now loaded with ldmatrix.x4.trans while A keeps the plain form. Everything else unchanged: XOR-swizzled shared tiles, 16-byte cp.async 2-stage K pipeline, direct float2 streaming stores, 128x64 tile, 256 threads, 48 KB smem.

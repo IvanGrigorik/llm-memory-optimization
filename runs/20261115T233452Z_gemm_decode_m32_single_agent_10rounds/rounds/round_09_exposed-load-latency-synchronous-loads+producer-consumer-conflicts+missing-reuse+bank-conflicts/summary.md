@@ -1,0 +1,1 @@
+Same tiling as the current best (BN=512, BK=16, 512 threads, 56 blocks, 1 KB aligned B row segments, one shared read of B per warp) with STAGES raised to 4, so three 18 KB tiles (a 48-row k-window, 54 KB per block) stay in flight. Round 8 (1 tile) and round 7 (2 tiles) bracket the in-flight optimum from below, so this probes the wide side before locking in the final kernel.

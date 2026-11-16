@@ -1,0 +1,388 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "complete",
+  "spec": {
+    "id": "memory_paged_attention",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/paged_attention",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "canonical_b64_h32_kv8_seed7",
+        "size": 64,
+        "seed": 7
+      },
+      {
+        "id": "tiny_b1_len1_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "mha_b3_h4_partial_pages_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "mqa_b2_h16_kv1_seed13",
+        "size": 2,
+        "seed": 13
+      },
+      {
+        "id": "long_b1_len65536_seed17",
+        "size": 65536,
+        "seed": 17
+      },
+      {
+        "id": "gqa_b8_h8_kv2_len2048_seed19",
+        "size": 8,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "canonical_b64_h32_kv8",
+        "size": 64,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "paged_attention_kernel",
+    "atol": 3e-05,
+    "rtol": 0.001,
+    "description": "Decode attention over a paged KV cache: 64 sequences x 32 query heads (8 KV heads, grouped-query), head dim 128, 16-token pages, context lengths random in [1, 16384] (~615K tokens, ~2.5 GB of FP16 K and V).",
+    "provenance": "Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite 2.",
+    "contract": {
+      "interface": "launch_paged_attention(const __half* q, const __half* k_cache, const __half* v_cache, const int* block_table, const int* seq_lens, float* out, int batch, int num_q_heads, int num_kv_heads, int max_pages_per_seq, float scale, cudaStream_t stream)",
+      "semantics": "For each sequence b and query head h, with kv = h / (num_q_heads / num_kv_heads) and L = seq_lens[b]: s_t = scale * dot(q[b][h], K_t), out[b][h] = sum_t softmax(s)_t * V_t over tokens t < L. Token t of sequence b lives in physical page p = block_table[b * max_pages_per_seq + t / 16], slot t % 16; K_t = k_cache[((p * 16 + t % 16) * num_kv_heads + kv) * 128 + d], same layout for V. q and out are [batch][num_q_heads][128]. scale = 1/sqrt(128).",
+      "dtype": "q, K and V are FP16, out is FP32. Use FP32 (or wider) softmax statistics and accumulation; FP16 probabilities in the P*V product are fine. Inputs must stay unchanged and every output must be written.",
+      "supported_sizes": "HEAD_DIM = 128 and PAGE_SIZE = 16 are fixed. Timed: batch 64, 32 query heads, 8 KV heads, lengths uniform in [1, 16384], max_pages_per_seq 1024. Correctness also covers batch 1 with length 1, batch 3 with 4 heads (MHA) and lengths 17, 1, 33, batch 2 with 16 query heads on 1 KV head (MQA) and lengths 16384, 5, batch 1 with one 65536-token sequence (max_pages_per_seq 4096), and batch 8 with 8/2 heads and lengths up to 2048. Lengths are read from seq_lens on the device; num_q_heads is a multiple of num_kv_heads.",
+      "observable_outputs": "Every output is compared with a double-precision CPU softmax: |out - ref| <= 3e-5 + 1e-3 * |ref|, out is NaN-filled first, and inputs must be unchanged. Physical pages are shuffled; block-table entries past a sequence's last page are -1, and slots past its length (and spare pages) hold K = 0, V = 1000, so reading them fails the check. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.",
+      "cache_policy": "The canonical K and V cache (~2.5 GB) is far above the 96 MiB L2.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_paged_attention on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define launch_paged_attention and paged_attention_kernel and include its own headers. launch_paged_attention may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.",
+      "restrictions": "Only kernel.cuh may change. Preserve the launch_paged_attention interface and the literal paged_attention_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions. Lengths and page placement differ between seeds."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_paged_attention.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "api_key_env": "DEEPINFRA_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 32768,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 3,
+        "initial_delay_seconds": 1,
+        "delay_step_seconds": 2,
+        "max_delay_seconds": 30
+      },
+      "input_cost_per_million": 0.098,
+      "output_cost_per_million": 0.294
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "profiler_guided",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": true
+    },
+    "method": "two_agent",
+    "agent_steps": {
+      "finder": 50,
+      "fixer": 50,
+      "single_agent": 150
+    },
+    "limits": {
+      "max_rounds": 10,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 10,
+      "batches": 5,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "904bdca59cb79d1001cd19f6f90101352fa9c470c534ccfb0606edb2b3f0c547"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_00/source",
+    "source_hash": "37555761c80892645f6136f89730b90459f1996015dc34d6627d45e40fac6ed5"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 10.322432,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_00/source",
+      "source_hash": "37555761c80892645f6136f89730b90459f1996015dc34d6627d45e40fac6ed5",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_missing-reuse+unvectorized-loads+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Missing reuse",
+        "Unvectorized loads",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 0,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Applied Missing reuse: one block per (seq, kv_head, split) stages each 16-token KV page into shared memory once and all GQA query-head warps (one warp per q head) read it, so every K/V byte is fetched from DRAM once instead of num_q_heads/num_kv_heads times. Applied Unvectorized loads: page loads are 16-B cp.async.cg copies (8 halves) instead of scalar 2-B loads, giving fully coalesced 256-B rows. Applied Exposed load latency: 2-stage cp.async pipeline (commit per page, wait_group 1) plus 4-split flash-decoding so long sequences no longer serialize; online softmax is folded to exp2 with a page-level rescale, FP32 accumulation, and a small merge kernel does the log-sum-exp combine. Block = 32*gqa threads, 16 KB shared, 4 dims/lane.",
+      "error": null,
+      "ms": 2.75763202,
+      "speedup_vs_baseline": 3.733696202149553,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_01/attempt-1/source",
+      "source_hash": "fee644fcd5dd39ce62cc8c2a21c6c93e49d06381dddafe225ae8f4a364dfd10a",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_01/attempt-1/build/kernel"
+    },
+    {
+      "round": 2,
+      "name": "round_02_producer-consumer-conflicts+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 1,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Fixed the compile error: __exp2f is not a device intrinsic here, so the hot-loop exponentials now go through a tiny pa_exp2() helper that emits ex2.approx.ftz.f32 (MUFU) via inline PTX; the merge kernel keeps plain exp2f. Everything else from attempt 1 is unchanged: 4-stage cp.async page pipeline (32 KB shared, 3 blocks/SM) with wait_group(2), prologue prefetch of 3 pages, and a single __syncthreads per page placed between the wait and the issue of page i+3 so 3 page loads stay in flight during compute. Splits target ~3400 blocks (8 for the timed shape) and warps are clamped to >=4.",
+      "error": null,
+      "ms": 2.70835197,
+      "speedup_vs_baseline": 3.802070157077848,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_02/attempt-2/source",
+      "source_hash": "98f32b8409d9181a176806f7d18ce092b24eb7706cf27adf3c5d034317deb887",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_02/attempt-2/build/kernel"
+    },
+    {
+      "round": 3,
+      "name": "round_03_global-atomics-and-cross-block-exchange+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Global atomics and cross-block exchange",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 2,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Applied Global atomics/cross-block exchange: dropped the separate merge kernel by electing the last split block of each (seq, kv_head) group with a global atomic counter after __threadfence; that block merges the log-sum-exp and writes the FP32 output, so partials stay in L2 and merges overlap the remaining page work instead of waiting for the whole grid. Partials now move as float4 (16-B coalesced). Applied Exposed load latency: finer splits (target 16 work items per SM slot, so 16 splits on the timed shape with a 32 MB workspace) shorten the drain wave and the tail where DRAM idles; the 4-stage cp.async pipeline (wait_group 2, 32 KB shared, 3 blocks/SM) and one barrier per page are kept. Expect a few percent from better length balance plus the removed merge launch.",
+      "error": null,
+      "ms": 2.6546239849999997,
+      "speedup_vs_baseline": 3.8620189932473616,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_03/attempt-1/source",
+      "source_hash": "775b59f6ed63eadcf7eb356a17edd9f7cd8f38ab9a0f8ecf2ed029c8965c35d1",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_03/attempt-1/build/kernel"
+    },
+    {
+      "round": 4,
+      "name": "round_04_producer-consumer-conflicts+global-atomics-and-cross-block-exchange",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Global atomics and cross-block exchange"
+      ],
+      "base_round": 3,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Applied Global atomics/cross-block exchange: split count is now per sequence (ceil(npages/32), capped at 32, workspace-capped on the host) so every block gets a bounded, near-uniform 1-32 page item and the ragged 1..16384 lengths pack evenly, cutting the drain tail; single-split groups write the FP32 output directly with no workspace round trip or atomic; the partial publish now uses atom.add.release.gpu instead of a full __threadfence(), with a fence.acq_rel.gpu in the elected merger; the merge is guarded for all-zero weights. Applied Producer-consumer conflicts: the block-table entry for the page about to be prefetched is loaded (__ldg) before cp.async.wait_group(2), so the copy-issue path no longer depends on a scalar global load; kept the 4-stage pipeline, 32 KB shared (3 blocks/SM), 128-thread blocks for gqa=4, and float4 partials.",
+      "error": null,
+      "ms": 2.634544015,
+      "speedup_vs_baseline": 3.9096920345056376,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_04/attempt-1/source",
+      "source_hash": "3c8da7da7eeea10cbfaf37b63968ffeed212809096a994638ca2989a99ff4900",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_04/attempt-1/build/kernel"
+    },
+    {
+      "round": 5,
+      "name": "round_05_exposed-load-latency-synchronous-loads+producer-consumer-conflicts",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Producer-consumer conflicts"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Applied Exposed load latency: the staged tile is halved to 8 tokens (half a KV page), so the 4-stage cp.async pipeline needs 16 KB of shared memory per block instead of 32 KB. Shared-memory residency goes from 3 to 5 blocks/SM, i.e. 12 -> 20 warps/SM at gqa=4, while the bytes in flight stay the same (3 tiles x 4 KB per block); the compute dependency chains (5 shuffle-xors per token) and the per-tile wait now have 5 independent warps per scheduler instead of 1. Applied Producer-consumer: still 3 tiles (1.5 pages) in flight with wait_group(2), the block-table entry for the tile being issued is read one iteration before the wait (two consecutive tiles share a page, so it is an L1 hit), and the barrier stays between wait and issue so copies restart as soon as a stage frees. The page/slot mapping, per-sequence split count, atom.add.release publish with the elected in-kernel merge, and float4 partials are unchanged. Tail tokens (t1 = min(len, split end)) are still masked, so odd lengths and the 1-token case are handled.",
+      "error": null,
+      "ms": 2.630656,
+      "speedup_vs_baseline": 3.9116994582339917,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_05/attempt-1/source",
+      "source_hash": "0ca34331e96bacadeecc370bf83e3cb55e2502115a7f25b332f48836f0977854",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_05/attempt-1/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_exposed-load-latency-synchronous-loads+producer-consumer-conflicts",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Producer-consumer conflicts"
+      ],
+      "base_round": 5,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Applied Exposed load latency: shared staging cut from 4x8-token stages (16 KB) to 3x8-token stages (12 KB), so 7 blocks/SM (28 warps) fit the 100 KB budget instead of 5 blocks (20 warps), which per the guidance raises occupancy by cutting shared memory per block; the q vector is now consumed after the prologue cp.asyncs are issued so its latency hides behind them. Applied Producer-consumer: 2 tiles stay in flight behind cp.async.wait_group(1), the block-table entry of the tile being issued is still read one iteration before the wait, and the barrier remains between the wait and the issue so a freed stage is refilled immediately. Added an unguarded fast path for full tiles to shorten the hot loop; odd lengths still take the masked path. Split/merge scheme and float4 partials unchanged.",
+      "error": null,
+      "ms": 2.60879993,
+      "speedup_vs_baseline": 3.9297027273379297,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_06/attempt-1/source",
+      "source_hash": "7bdfda2c5ca0b86e306b5620ec1b60b9d97c6672dde83b9a24b2c4b1286a624c",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_06/attempt-1/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_uncoalesced-access+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Uncoalesced access",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 6,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Applied Uncoalesced access: each block now stages two adjacent KV heads (kvpb=2) with shared layout [token][kv][dim], so a warp's 32x16-B cp.async copies cover one contiguous 512-B cache run instead of two 256-B runs 2 KB apart; the warp-uniform (m,l) scalars are stored by lane 0 only. Applied Exposed load latency: 8 warps per block (2 KV heads x gqa) with the same 3x8-token stage budget moved to 24 KB of dynamic shared memory, giving 4 blocks / 32 warps and 64 KB of tiles in flight per SM (round 6: 7 blocks / 28 warps / 56 KB). Kept the 3-stage pipeline with wait_group(1), block-table id issued one tile ahead, per-sequence splits, atom.add.release election with in-kernel merge and float4 partials; election is now per kv head inside the block (two counters, two flags) and each warp merges its own (kv,qh) pair. Fallback kvpb=1 path keeps MQA/MHA and odd-head cases correct.",
+      "error": null,
+      "ms": 2.628095985,
+      "speedup_vs_baseline": 3.916800569215131,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_07/attempt-1/source",
+      "source_hash": "cd7c5e1434bfcb6d9356ce42b59bb4bb0d52f27add3f8a6f6a8dec1dfc9fe64f",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_07/attempt-1/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_producer-consumer-conflicts+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 6,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 6 rewritten with a deeper, cheaper pipeline. Producer-consumer: 4 stages of 4-token tiles (quarter page) with cp.async.wait_group(2), so 3 tile copies stay in flight during compute instead of 2, one commit group per tile, and the block-table id of the tile being issued is still read one iteration before the wait. Exposed load latency: the stage budget drops from 12 KB to 8 KB of shared memory per block, so shared-memory residency rises from 7 blocks (28 warps) to ~11 blocks (44 warps) per SM; the K and V copies of a tile now use one 16-B cp.async per thread (all threads busy) instead of two, and q is still consumed after the prologue copies are issued. Kept the per-sequence split count, atom.add.release election with the in-kernel merge, float4 partials, the unguarded full-tile fast path and masked tails. Expect a small gain from more warps and one more stage in flight.",
+      "error": null,
+      "ms": 2.612400055,
+      "speedup_vs_baseline": 3.9399233399572102,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "f32bebc070f6b854265ec8ef2edeed6e8f41fbcca116300926fa82f84a404b92",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_uncoalesced-access+producer-consumer-conflicts",
+      "strategies": [
+        "Uncoalesced access",
+        "Producer-consumer conflicts"
+      ],
+      "base_round": 8,
+      "correct": true,
+      "attempts": 3,
+      "summary": "Repaired the corrupted identifiers from the previous attempt (reinterpret_cast, cudaDevAttrMultiProcessorCount, __syncthreads, __shfl_xor_sync, INFINITY, min/max, etc.) so the file compiles again. Kept the round-9 strategy changes: kvpb=2 staging of two adjacent KV heads in [token][kv][dim] shared layout (one contiguous 512-B run per warp copy), one coalesced 128-B block-table prefetch per split with shared-broadcast page ids (global fallback past 32 pages), 4 stages of 4-token tiles (16 KB shared, 256-thread blocks, 6 blocks/SM, 48 warps, 72 KB in flight), cp.async.wait_group(2), per-KV-head atom.add.release election with in-kernel merge, float4 partials and masked tails. Also made the election count splits_b*hgroups so multi-q-head-group blocks (gqa>8) still elect exactly one merger.",
+      "error": null,
+      "ms": 2.6373120549999998,
+      "speedup_vs_baseline": 3.9139729902004334,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_09/attempt-3/source",
+      "source_hash": "af58634cb3edaf44de98595df13049270f0231ca5e9565c72c2bb55eb66f2b77",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_09/attempt-3/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_exposed-load-latency-synchronous-loads+producer-consumer-conflicts",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Producer-consumer conflicts"
+      ],
+      "base_round": 8,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 8 rewritten to push occupancy to the 48-warp ceiling. Exposed load latency: shared staging cut from 4 to 3 stages of 4-token tiles (6 KB vs 8 KB per block), so 12 blocks x 128 threads = 48 warps fit per SM (round 8: ~11 blocks / 44 warps), and __launch_bounds__(256, 6) caps registers at 42/thread so the extra block is not lost to register pressure. Producer-consumer: still 2 tile copies in flight behind cp.async.wait_group(1), one commit group per tile, block-table id of the tile being issued read before the wait, barrier kept between the wait and the issue so a freed stage is refilled at once. The elected-merger counter now expects splits_b*hgroups bumps (PA_MAX_WARPS lowered to 8, so gqa=16 shapes use hgroups=2 and must still elect exactly one merger). Kept per-sequence splits, atom.add.release publish with in-kernel merge, float4 partials, unguarded full-tile fast path and masked tails. Expect a small gain from +9% warps at unchanged DRAM traffic.",
+      "error": null,
+      "ms": 2.65727997,
+      "speedup_vs_baseline": 3.8831466448753607,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_10/attempt-1/source",
+      "source_hash": "52fdb33ddde683394d3ec1729284d69c7fdf3e9080ac714ed7d180254c80c353",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T072834Z_memory_suite2_paged_attention_two_agent_10rounds/internal/rounds/round_10/attempt-1/build/kernel"
+    }
+  ],
+  "best": 8,
+  "round": 10,
+  "usage": {
+    "llm_calls": 85,
+    "gpu_invocations": 464,
+    "cost_usd": 0.374984064,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 4273.134513306984,
+    "input_tokens": 2251896,
+    "output_tokens": 524824,
+    "reasoning_tokens": 436022,
+    "reasoning_tokens_reported_responses": 85,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "device": {
+    "sm_clock_khz": 2505000.0,
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "memory_bus_width_bits": 384.0,
+    "l2_cache_bytes": 100663296.0,
+    "blocks_per_sm_max": 24.0,
+    "registers_per_sm": 65536.0,
+    "registers_per_thread_max": 255.0,
+    "shared_memory_per_block_bytes": 49152.0,
+    "shared_memory_per_block_optin_bytes": 101376.0,
+    "shared_memory_per_sm_bytes": 102400.0,
+    "threads_per_block_max": 1024.0,
+    "threads_per_sm_max": 1536.0,
+    "memory_clock_khz": 10001000.0,
+    "sm_count": 142.0,
+    "warp_size": 32.0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 10 optimization rounds"
+}

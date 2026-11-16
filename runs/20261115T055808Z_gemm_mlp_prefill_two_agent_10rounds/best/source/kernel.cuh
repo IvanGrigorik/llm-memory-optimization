@@ -1,73 +1,178 @@
-// Baseline FP16 x FP16 -> FP32 GEMM on tensor cores (WMMA) for one fixed shape. Only this file is editable.
+// FP16 x FP16 -> FP32 tensor-core GEMM, fully specialized for M=8192, N=28672, K=8192.
+// 128x256x32 CTA tile, 512 threads (2x8 warps, 64x32 per warp), 3-stage cp.async pipeline,
+// 16B vectorized global->shared copies, padded shared tiles, L2-friendly tile swizzle and a
+// float4 epilogue staged through shared memory.
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
 #include <cstddef>
 
-namespace gemm_baseline {
-constexpr int M = 8192, N = 28672, K = 8192;                 // the only shape this kernel must handle
-constexpr int BM = 64, BN = 64, BK = 16, THREADS = 128;  // 4 warps in a 2x2 layout, 32x32 outputs each
-constexpr bool ROW_TAIL = M % BM != 0;                   // only rows can be ragged for these shapes
-static_assert(N % BN == 0 && K % BK == 0, "N and K must be multiples of the tile");
-}  // namespace gemm_baseline
+namespace gemm_opt {
+constexpr int M = 8192, N = 28672, K = 8192;
 
-// C[M,N] = A[M,K] * B[K,N], all row-major. Each block computes a 64x64 tile of C.
-// Per 16-wide K step, the block copies the A and B tiles from global into shared
-// memory with scalar half loads, waits at __syncthreads, runs the WMMA 16x16x16
-// multiplies, and waits again. There is one shared-memory stage, no padding, and no
-// copy/compute overlap. Each warp stages its accumulators through shared memory and
-// stores them with scalar writes (rows past M are skipped when M is not a multiple of 64).
-__global__ void __launch_bounds__(128) gemm_kernel(const __half* __restrict__ A, const __half* __restrict__ B,
-                                                   float* __restrict__ C) {
+constexpr int BM = 128, BN = 256, BK = 32;
+constexpr int THREADS = 512;
+constexpr int NWARP = THREADS / 32;            // 16 warps
+constexpr int WM = 2, WN = NWARP / WM;         // 2 x 8 warp grid
+constexpr int WARP_M = BM / WM;                // 64 rows per warp
+constexpr int WARP_N = BN / WN;                // 32 cols per warp
+constexpr int MF = WARP_M / 16;                // 4 wmma fragments along m
+constexpr int NF = WARP_N / 16;                // 2 wmma fragments along n
+constexpr int STAGES = 3;                      // cp.async pipeline depth
+
+constexpr int AS_LD = BK + 16;                 // 48 halves = 96 B rows (32B aligned)
+constexpr int BS_LD = BN + 16;                 // 272 halves = 544 B rows
+constexpr int AS_H = BM * AS_LD;
+constexpr int BS_H = BK * BS_LD;
+constexpr int STAGE_H = AS_H + BS_H;
+constexpr int PIPE_BYTES = STAGES * STAGE_H * 2;
+
+constexpr int EPI_LD = 36;                     // padded floats per epilogue row
+constexpr int EPI_BYTES = NWARP * 16 * EPI_LD * 4;
+
+constexpr int SMEM_BYTES = (PIPE_BYTES > EPI_BYTES ? PIPE_BYTES : EPI_BYTES) + 32;
+
+constexpr int NUM_M_TILES = M / BM;            // 64
+constexpr int NUM_N_TILES = N / BN;            // 112
+constexpr int GM = 16, GN = 4;                 // tile group sized for the 96 MB L2
+constexpr int GRP_N = NUM_N_TILES / GN;        // 28
+constexpr int BLOCKS_PER_GROUP = GM * GN;      // 64
+constexpr int NUM_BLOCKS = NUM_M_TILES * NUM_N_TILES;
+constexpr int NUM_K_STEPS = K / BK;            // 256
+static_assert(NUM_M_TILES % GM == 0 && NUM_N_TILES % GN == 0, "group tiling");
+static_assert(M % BM == 0 && N % BN == 0 && K % BK == 0, "fixed shape tiling");
+static_assert(BK % 16 == 0 && WARP_M % 16 == 0 && WARP_N % 16 == 0, "fragment tiling");
+}  // namespace gemm_opt
+
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(src));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int NG>
+__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(NG)); }
+
+// Coalesced 16-byte-per-thread global -> shared copy of one A/B k-slice into a pipeline stage.
+__device__ __forceinline__ void load_tile(const __half* __restrict__ A, const __half* __restrict__ B,
+                                          char* stage, int bm, int bn, int k0, int tid) {
+    using namespace gemm_opt;
+    __half* As = reinterpret_cast<__half*>(stage);
+    __half* Bs = As + AS_H;
+    {
+        const int r = tid >> 2;              // 0..127
+        const int c = (tid & 3) << 3;        // 0,8,16,24
+        cp_async16(As + r * AS_LD + c, A + static_cast<std::size_t>(bm + r) * K + (k0 + c));
+    }
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int e = tid + p * THREADS;
+        const int r = e >> 5;                // 0..31
+        const int c = (e & 31) << 3;         // 0..248
+        cp_async16(Bs + r * BS_LD + c, B + static_cast<std::size_t>(k0 + r) * N + (bn + c));
+    }
+}
+
+__global__ void __launch_bounds__(gemm_opt::THREADS) gemm_kernel(const __half* __restrict__ A,
+                                                                const __half* __restrict__ B,
+                                                                float* __restrict__ C) {
     using namespace nvcuda;
-    using namespace gemm_baseline;
-    __shared__ __align__(32) __half As[BM][BK];
-    __shared__ __align__(32) __half Bs[BK][BN];
-    __shared__ __align__(32) float Cs[THREADS / 32][16][16];
+    using namespace gemm_opt;
+    extern __shared__ __align__(32) char smem_raw[];
+    char* sbase = smem_raw;
+    {
+        const unsigned long long a = reinterpret_cast<unsigned long long>(sbase);
+        if (a & 31ull) sbase += 32u - static_cast<unsigned>(a & 31ull);
+    }
 
-    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-    const int wm = warp / 2, wn = warp % 2;
-    const int bm = blockIdx.y * BM, bn = blockIdx.x * BN;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wm = warp / WN, wn = warp % WN;
 
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[2];
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b[2];
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
-    for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+    // Swizzle the block index into a GM x GN group of tiles so the group's A/B panels stay in L2.
+    const int pid = blockIdx.x;
+    const int gid = pid / BLOCKS_PER_GROUP;
+    const int lin = pid - gid * BLOCKS_PER_GROUP;
+    const int gm = gid / GRP_N, gn = gid - gm * GRP_N;
+    const int tm = lin / GN, tn = lin - tm * GN;
+    const int bm = (gm * GM + tm) * BM;
+    const int bn = (gn * GN + tn) * BN;
 
-    const __half zero = __float2half(0.0f);
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        for (int e = tid; e < BM * BK; e += THREADS) {
-            const int r = e / BK, c = e % BK, gr = bm + r;
-            As[r][c] = (!ROW_TAIL || gr < M) ? A[static_cast<std::size_t>(gr) * K + k0 + c] : zero;
-        }
-        for (int e = tid; e < BK * BN; e += THREADS) {
-            const int r = e / BN, c = e % BN;
-            Bs[r][c] = B[static_cast<std::size_t>(k0 + r) * N + bn + c];
-        }
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[MF];
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b[NF];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[MF][NF];
+#pragma unroll
+    for (int i = 0; i < MF; ++i)
+#pragma unroll
+        for (int j = 0; j < NF; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+
+    // Prologue: fill STAGES-1 pipeline buffers.
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        load_tile(A, B, sbase + s * (STAGE_H * 2), bm, bn, s * BK, tid);
+        cp_commit();
+    }
+
+    const int arow = wm * WARP_M;
+    const int bcol = wn * WARP_N;
+
+    for (int kt = 0; kt < NUM_K_STEPS; ++kt) {
+        const int pf = kt + STAGES - 1;
+        if (pf < NUM_K_STEPS)
+            load_tile(A, B, sbase + (pf % STAGES) * (STAGE_H * 2), bm, bn, pf * BK, tid);
+        cp_commit();
+        cp_wait<STAGES - 1>();   // only the oldest group (stage kt) must be complete
         __syncthreads();
-        for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(a[i], &As[wm * 32 + i * 16][0], BK);
-        for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], &Bs[0][wn * 32 + j * 16], BN);
-        for (int i = 0; i < 2; ++i)
-            for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+
+        const char* cur = sbase + (kt % STAGES) * (STAGE_H * 2);
+        const __half* As = reinterpret_cast<const __half*>(cur);
+        const __half* Bs = As + AS_H;
+#pragma unroll
+        for (int kf = 0; kf < BK / 16; ++kf) {
+#pragma unroll
+            for (int i = 0; i < MF; ++i)
+                wmma::load_matrix_sync(a[i], As + (arow + i * 16) * AS_LD + kf * 16, AS_LD);
+#pragma unroll
+            for (int j = 0; j < NF; ++j)
+                wmma::load_matrix_sync(b[j], Bs + (kf * 16) * BS_LD + bcol + j * 16, BS_LD);
+#pragma unroll
+            for (int i = 0; i < MF; ++i)
+#pragma unroll
+                for (int j = 0; j < NF; ++j) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+        }
         __syncthreads();
     }
 
-    for (int i = 0; i < 2; ++i)
-        for (int j = 0; j < 2; ++j) {
-            wmma::store_matrix_sync(&Cs[warp][0][0], acc[i][j], 16, wmma::mem_row_major);
-            __syncwarp();
-            for (int e = lane; e < 256; e += 32) {
-                const int r = bm + wm * 32 + i * 16 + e / 16, c = bn + wn * 32 + j * 16 + e % 16;
-                if (!ROW_TAIL || r < M) C[static_cast<std::size_t>(r) * N + c] = Cs[warp][e / 16][e % 16];
-            }
-            __syncwarp();
+    // Epilogue: one padded 16x32 float buffer per warp, then float4 stores to C.
+    float* Cs = reinterpret_cast<float*>(sbase);
+    float* my = Cs + warp * (16 * EPI_LD);
+    const int col0 = bn + bcol;
+#pragma unroll
+    for (int i = 0; i < MF; ++i) {
+        wmma::store_matrix_sync(my, acc[i][0], EPI_LD, wmma::mem_row_major);
+        wmma::store_matrix_sync(my + 16, acc[i][1], EPI_LD, wmma::mem_row_major);
+        __syncwarp();
+        const int row0 = bm + arow + i * 16;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int r = (lane >> 2) + p * 8;
+            const int c = (lane & 3) << 3;
+            const float4 v0 = *reinterpret_cast<const float4*>(my + r * EPI_LD + c);
+            const float4 v1 = *reinterpret_cast<const float4*>(my + r * EPI_LD + c + 4);
+            float* dst = C + static_cast<std::size_t>(row0 + r) * N + col0 + c;
+            *reinterpret_cast<float4*>(dst) = v0;
+            *reinterpret_cast<float4*>(dst + 4) = v1;
         }
+        __syncwarp();
+    }
 }
 
 inline void launch_gemm(const __half* A, const __half* B, float* C, cudaStream_t stream) {
-    using namespace gemm_baseline;
-    const dim3 grid(N / BN, (M + BM - 1) / BM);
-    gemm_kernel<<<grid, THREADS, 0, stream>>>(A, B, C);
+    using namespace gemm_opt;
+    static bool configured = false;
+    if (!configured) {
+        cudaFuncSetAttribute(gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
+        configured = true;
+    }
+    gemm_kernel<<<NUM_BLOCKS, THREADS, SMEM_BYTES, stream>>>(A, B, C);
 }

@@ -13,6 +13,7 @@ Five benchmarks chosen so that, together, they exercise all nine strategies in `
 Each new folder has:
 - **`driver.cu`:** immutable. It holds a fixed shape table selected by `--size`, seeded inputs, an independent CPU reference, `check`/`time`/`profile` modes, and a bounded 2048-value output sample.
 - **`kernel.cuh`:** the editable baseline, round 0.
+- **`torch_version.py`:** the same operation in PyTorch, with a `torch.compile` version. `python3 <folder>/torch_version.py` checks that eager and compiled outputs match and times both on the canonical shape. Every kernel folder has one, including the `gemm_shapes/*` folders and the memory suite 2 folders (`spmv`, `paged_attention`, `scan`, `scatter_add`, `w4a16_gemv`). `scripts/memory_suite2_compare.py` imports it to compare finished runs.
 
 The baselines are the textbook first version, deliberately not tuned:
 

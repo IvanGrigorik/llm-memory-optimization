@@ -1,6 +1,6 @@
 {
   "runner": "finder-fixer-rounds-v1",
-  "status": "running",
+  "status": "complete",
   "spec": {
     "id": "gemm_mlp_prefill",
     "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/gemm_shapes/mlp_prefill",
@@ -234,21 +234,129 @@
       "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_04/attempt-1/source",
       "source_hash": "23033ef0e8361c37e923bdefd3c3b65a2cd4d3c68dd73424a2fcdb15db37b8cf",
       "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_04/attempt-1/build/kernel"
+    },
+    {
+      "round": 5,
+      "name": "round_05_producer-consumer-conflicts+uncoalesced-access",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Uncoalesced access"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Kept round 4's 128x256x32 / 512-thread / 2x8-warp layout, XOR-swizzled shared tiles, ldmatrix + mma.sync m16n8k16 and 4-stage cp.async. Producer-consumer conflicts: re-phased the pipeline so cp_wait(STAGES-2)=2 waits only for the stage being read, immediately before the single per-k-step barrier, and the refill of stage kt+3 is issued right after that barrier into the buffer freed by stage kt-1 - three tile loads stay in flight during compute instead of two (one extra stage of latency slack), still one __syncthreads per k-step. Uncoalesced access: replaced the direct float2 C stores with a per-warp 16x32 shared staging tile (stride 40 floats, conflict-free float2 writes and float4 reads, buffer reused from the dead pipeline after one barrier) and 16-byte C stores covering four full 128 B rows per request. Widened the L2 tile group to 16x8 = 128 blocks (~64 MB) to match the 142 resident CTAs. Expect fewer barrier stalls and half the C store instructions.",
+      "error": null,
+      "ms": 37.92788695,
+      "speedup_vs_baseline": 4.080798640431509,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_05/attempt-1/source",
+      "source_hash": "2b6e1c8384bd6340790fbbf3c840502d6d23d3d67d7ccfe6643a2ae540cc03a6",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_05/attempt-1/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_missing-reuse+producer-consumer-conflicts",
+      "strategies": [
+        "Missing reuse",
+        "Producer-consumer conflicts"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Rebuilt round 4 with 8 warps (256 threads, 2x4 grid) instead of 16: warp tile 64x64, MT=4/NT=8, 128 FP32 accumulators/thread. Missing reuse: each ldmatrix fragment now feeds twice as many mma (8 shared loads per 32 mma vs 6 per 16, -33% LDS traffic/issue), the L2 block group is 16x8=128 CTAs (traffic-optimal for a 128-CTA resident set: A re-read 14x, B 4x => 3.5 GiB vs 5.4 GiB), and C uses streaming st.global.cs float2 stores so the 896 MB of output does not evict A/B panels from L2. Producer-consumer: kept the 4-stage cp.async ring (refill of stage kt+3 before compute, one barrier per k-step, wait_group(2) after compute) and issue all eight ldmatrix.x4 of a k16 slice before any of its mma so the tensor pipe stays fed with only 2 warps/scheduler. Shared memory 96 KB, 1 CTA/SM.",
+      "error": null,
+      "ms": 36.664320000000004,
+      "speedup_vs_baseline": 4.27737737942501,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_06/attempt-1/source",
+      "source_hash": "c1444494de39d3ea5497f5b40b3e3ca7dd005d10676ebc7681b94cf308792fe0",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_06/attempt-1/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_exposed-load-latency-synchronous-loads+missing-reuse",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Kept round 4's 128x256x32 tile, 512 threads (2x8 warps, 64x32 per warp), XOR-swizzled shared tiles, 4-stage cp.async and ldmatrix + mma.sync m16n8k16. Missing reuse: widened the L2 tile group from 16x4=64 to 16x8=128 CTAs, which matches the ~142-CTA resident set so a wave shares its A panel (A re-read 14x, B 4x) - A+B DRAM traffic drops from ~5.4 GB to ~3.6 GB; C is now written with streaming __stcs float2 stores so the 896 MB output is evicted first instead of flushing the A/B panels out of the 96 MB L2. Exposed load latency: global loads stay fully async - refill of stage kt+3 issued before compute, wait_group(2) at the end of the body, three tile loads (73 KB) in flight, one __syncthreads per k-step - and the traffic cut removes the cp.async wait pressure, since 128 regs/thread are already spent on the 64 accumulators. Shared memory 98.3 KB, 1 CTA/SM.",
+      "error": null,
+      "ms": 38.41737555,
+      "speedup_vs_baseline": 4.092628211819639,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_07/attempt-1/source",
+      "source_hash": "6056294508ac7b0b37ad5ce2becc5c9c7daf1aa3a30de27d6f5e32db300384b4",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_07/attempt-1/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_producer-consumer-conflicts+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 6,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Kept round 6's 128x256x32 tile, 256 threads (8 warps, 64x64 warp tile, MT=4/NT=8, 128 accumulators), XOR-swizzled shared tiles, 4-stage cp.async ring and 16x8 L2 group; only the pipeline was re-phased. Producer-consumer conflicts: the six cp.async of the refill stage are now issued between the A ldmatrix burst and the B ldmatrix burst of the current k-step (previously all at the top), so the producer's issue slots hide under the first burst's LDS latency and no tensor burst is interrupted; all producer addresses (global base + swizzled shared slot) are precomputed once, removing ~30 index ALU ops per k-step from the critical path. Exposed load latency: still 4 stages / 3 committed groups with wait_group(2) after all mma, so two tiles (48 KB) stay in flight during compute; slice 1's ldmatrix is issued while slice 0's mma are still in flight. Expect fewer barrier/LDS bubbles and slightly better tensor-pipe occupancy.",
+      "error": null,
+      "ms": 36.406110749999996,
+      "speedup_vs_baseline": 4.29324335338402,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "252ffeb93e404a56ef152f0dc22f90e8abeed3ce4b55e83e370b869ee31b7eec",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_exposed-load-latency-synchronous-loads+missing-reuse",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse"
+      ],
+      "base_round": 8,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Exposed load latency: doubled occupancy from 8 to 16 warps/SM by moving round 8's kernel to 512 threads (2x8 warps, 64x32 warp tile, MT=4/NT=4/NG=2, 64 FP32 accumulators/thread) so all four SMSPs hold four warps and one warp's cp.async wait + per-k-step barrier bubble is hidden by the others; registers drop from ~200 to ~120 per thread (inside the 128-reg cap of 512 threads, no spills) and the 4-stage ring still keeps two 24 KB tiles in flight with wait_group(2) after all mma. Producer descriptors are now 32-bit offsets (1 A + 2 B cp.async per thread) precomputed once, refill still issued between the A and B ldmatrix bursts. Missing reuse: tile kept at 128x256 (max area the 64K register file allows, ~85 FLOP/byte of shared fill), 16x8 L2 group and __stcs C stores unchanged, so the extra warps cost no reuse. Shared memory 98.3 KB, 1 CTA/SM.",
+      "error": null,
+      "ms": 38.066688549999995,
+      "speedup_vs_baseline": 4.141127019571027,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "9a21f89a76705d5dce57de89141a402d30bb6cbbb8f104c2aac60ac718f7c29e",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_09/attempt-1/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_exposed-load-latency-synchronous-loads+producer-consumer-conflicts",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Producer-consumer conflicts"
+      ],
+      "base_round": 8,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Repaired the mangled identifiers from the previous attempt (static_assert, cudaFuncSetAttribute / cudaFuncAttributeMaxDynamicSharedMemorySize, unroll/threadIdx/etc.); the file is now plain round 8 plus the intended k-loop change. Exposed load latency: the k-step is register-pipelined - two fragment register sets (a0/a1, b0/b1, +32 regs, ~230/thread, inside the 256 budget of __launch_bounds__(256,1)) are live, so all 16 ldmatrix.x4 of both k16 slices are issued before the first mma and the 64 mma run back to back with no inter-slice LDS bubble; the 4-stage ring, three committed groups and wait_group(2) after all mma are unchanged (two tiles, 48 KB, in flight). Producer-consumer: the six refill cp.async stay between the slice-0 A burst and B burst, hidden under the first burst's LDS latency. Tile, swizzle, 16x8 L2 group and __stcs epilogue unchanged.",
+      "error": null,
+      "ms": 36.4665756,
+      "speedup_vs_baseline": 4.314539037770248,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_10/attempt-2/source",
+      "source_hash": "4abe8efb25877dbdb595e6c9fde780c5327f6f5b9f750ad50a686a241ea498bb",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261115T055808Z_gemm_mlp_prefill_two_agent_10rounds/internal/rounds/round_10/attempt-2/build/kernel"
     }
   ],
   "best": 1,
-  "round": 4,
+  "round": 10,
   "usage": {
-    "llm_calls": 28,
-    "gpu_invocations": 136,
-    "cost_usd": 0.09234206800000001,
+    "llm_calls": 81,
+    "gpu_invocations": 322,
+    "cost_usd": 0.31050173000000003,
     "llm_retries": 0,
     "llm_failed_attempts": 0,
-    "elapsed_seconds": 1244.3282488558907,
-    "input_tokens": 420680,
-    "output_tokens": 173862,
-    "reasoning_tokens": 158408,
-    "reasoning_tokens_reported_responses": 27,
+    "elapsed_seconds": 4131.251307874889,
+    "input_tokens": 1543366,
+    "output_tokens": 541673,
+    "reasoning_tokens": 488760,
+    "reasoning_tokens_reported_responses": 80,
     "reasoning_tokens_missing_responses": 0
   },
   "device": {
@@ -269,5 +377,5 @@
     "warp_size": 32.0
   },
   "baseline_ready": true,
-  "reason": "Original validated and measured"
+  "reason": "Completed all 10 optimization rounds"
 }
