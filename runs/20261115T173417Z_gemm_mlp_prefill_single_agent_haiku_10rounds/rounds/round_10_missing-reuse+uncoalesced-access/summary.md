@@ -1,0 +1,1 @@
+Combines the round 9 staged, 16-byte streaming epilogue with the 16 M x 8 N block grouping from round 4 (lowest DRAM reads, 2.25 GB). Mainloop unchanged: 128x256x64 tile, 8 warps of 64x64, 2-stage cp.async, swizzled ldmatrix, fragment double-buffering. Expected effect is within noise of the best round; this is the final round.

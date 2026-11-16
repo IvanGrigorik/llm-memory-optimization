@@ -1,0 +1,1 @@
+Builds on round 7 (best so far: 128x256 block tile, 8 warps of 64x64, 2-stage cp.async pipeline, float4 row-segment stores). Change: epilogue scratch row stride 40 floats (160 B, 16-B aligned rows) in place of 36, to test whether the shared-memory epilogue traffic changes. Expected effect is small; this is the last round.

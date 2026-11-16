@@ -1,0 +1,1 @@
+Fused-merge kernel (last-block combine, shared-memory page table, 8x16-lane groups sharing K/V across 4 query heads, 16B loads) with 2048-token split-KV chunks. Halves the block count and early-exit blocks; the trade-off is a coarser tail. Tests whether the fixed per-block overhead matters more than tail balance at this size.

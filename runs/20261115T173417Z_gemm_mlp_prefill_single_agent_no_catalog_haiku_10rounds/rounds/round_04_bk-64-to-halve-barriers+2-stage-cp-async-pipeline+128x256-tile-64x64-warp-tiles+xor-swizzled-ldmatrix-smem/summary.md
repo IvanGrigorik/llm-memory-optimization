@@ -1,0 +1,1 @@
+Same 128x256 tile and 64x64 warp tiles, but BK=64 with a 2-stage cp.async pipeline (96 KB dynamic smem). Halves the number of block-wide barriers per K step (barrier stalls were about 13%) and gives each stage four k16 steps of MMA work to hide load latency. A and B swizzles are adjusted to the 128B and 512B row layouts.

@@ -1,0 +1,1 @@
+Strategies: exposed-latency fix on round 5. Same kernel with __launch_bounds__(128, 5) to cap registers near 102 (round 5 used 116, i.e. 4 blocks/SM), raising resident warps from 16 to 20 per SM while keeping the one-step prefetch and packed-x reuse. Expected: slightly better latency hiding and DRAM utilization above 89%, unless the cap causes spills.

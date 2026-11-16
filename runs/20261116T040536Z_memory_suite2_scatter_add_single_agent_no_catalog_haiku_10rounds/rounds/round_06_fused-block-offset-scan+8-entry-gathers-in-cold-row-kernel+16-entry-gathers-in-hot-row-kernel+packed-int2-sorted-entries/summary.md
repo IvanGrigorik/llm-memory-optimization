@@ -1,0 +1,1 @@
+Builds on round 5 (3.58 ms, fastest). Fuses the middle scan stage into the final scan: each block sums the preceding block totals itself (256-thread reduction), removing one kernel launch. Everything else is unchanged. Expected gain is small (one fewer launch and a short dependency in the sort phase).

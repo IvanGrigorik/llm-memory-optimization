@@ -1,0 +1,1 @@
+Tests wave balance: 64-column tiles with 4 warps (16 columns each), 448 blocks, 3 blocks per SM (about 29KB smem per block). Same mma.sync + ldmatrix + 4-stage cp.async pipeline, BK=32. Expected: parity or a small change against round 4 (0.5396 ms), since the kernel is DRAM-bound.

@@ -1,0 +1,1 @@
+Round 6's 256x128 block tile (4x2 warps of 64x64, group of 8 m-tiles, XOR-swizzled ldmatrix) with a deeper 4-stage cp.async pipeline at BK=32 (96 KB dynamic smem). Finer K steps give more pipeline depth for load latency, at the cost of twice as many barriers. This is the final experiment; the fastest correct kernel so far is still round 6 at 31.1 ms.

@@ -1,0 +1,1 @@
+Round-7 kernel (single-pass decoupled look-back, 4096-element tiles, 256 threads, 8 blocks per SM, grow-only scratch buffer) with streaming cache hints: evict-first __ldcs loads for the read-once input and __stcs stores for the write-once output. Targets slightly better DRAM efficiency; the expected gain is small.

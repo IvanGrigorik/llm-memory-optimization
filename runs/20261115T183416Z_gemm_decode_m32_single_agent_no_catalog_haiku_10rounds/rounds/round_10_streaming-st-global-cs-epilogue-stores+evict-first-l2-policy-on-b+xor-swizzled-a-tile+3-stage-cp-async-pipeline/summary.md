@@ -1,0 +1,1 @@
+Round 8 kernel (3-stage cp.async with evict_first B, XOR-swizzled unpadded A, 4 warps × 32 columns, 3 blocks/SM) with streaming st.global.cs float2 epilogue stores, so the 3.6 MB output does not displace cached A in L2. Expected: parity with round 8 (about 0.538 ms), since the kernel is DRAM-bound.

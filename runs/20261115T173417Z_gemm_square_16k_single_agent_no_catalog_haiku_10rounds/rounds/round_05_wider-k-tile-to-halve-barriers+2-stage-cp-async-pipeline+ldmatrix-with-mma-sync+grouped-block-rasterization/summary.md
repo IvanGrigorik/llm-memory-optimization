@@ -1,0 +1,1 @@
+Round-2 best config (128x256 block, 8 warps of 64x64, ldmatrix/mma.sync, grouped rasterization) with the K tile widened to 64 and a 2-stage cp.async pipeline (96 KB). This halves the number of block-wide barriers and gives four k16 steps of tensor work between syncs. Swizzles are updated for 128B A rows and 512B B rows. Expect a small gain if barrier stalls are a factor.

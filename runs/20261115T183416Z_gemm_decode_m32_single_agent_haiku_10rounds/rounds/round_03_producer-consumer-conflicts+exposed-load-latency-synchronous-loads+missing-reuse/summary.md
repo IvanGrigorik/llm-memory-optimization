@@ -1,0 +1,1 @@
+Wider blocks: 256 threads (8 warps) cover 128 columns each, giving 224 blocks at 3 blocks/SM (30 KB smem each). Halves the number of blocks sharing A and reduces per-block barrier overhead relative to round 1's 4-warp blocks. Same cp.async 3-stage pipeline, BK=32, swizzled ldmatrix/ldmatrix.trans and mma.sync m16n8k16. Goal: lower barrier stalls and fewer redundant A reads.

@@ -1,0 +1,1 @@
+Round 2 pipeline with 4 warps per block (128 threads), each warp covering 32 columns (four n8 tiles, 8 mma per k16). Fewer threads per __syncthreads should cut barrier stalls. Still 128-column tiles, BK=32, 4-stage cp.async, 2 blocks/SM, 224 blocks. Expected: small gain or parity with round 2.

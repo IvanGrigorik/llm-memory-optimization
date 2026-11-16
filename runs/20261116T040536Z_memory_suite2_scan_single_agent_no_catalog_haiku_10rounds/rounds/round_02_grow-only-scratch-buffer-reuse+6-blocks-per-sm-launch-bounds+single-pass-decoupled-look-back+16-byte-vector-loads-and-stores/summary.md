@@ -1,0 +1,1 @@
+Same single-pass decoupled look-back scan (4096-element tiles, 256 threads, 16-byte vector loads and stores). Two changes: the status and ticket scratch buffer is a grow-only allocation reused across calls, removing per-call cudaMallocAsync and cudaFreeAsync; __launch_bounds__(256, 6) caps registers so 6 blocks fit per SM to hide look-back latency.

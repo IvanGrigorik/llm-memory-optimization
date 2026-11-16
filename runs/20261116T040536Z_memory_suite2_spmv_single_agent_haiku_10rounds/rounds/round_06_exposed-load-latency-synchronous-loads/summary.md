@@ -1,0 +1,1 @@
+Round 5 kernel (3.09 ms) with two parameter changes. The heavy-group threshold drops from 8192 to 2048 nonzeros, since the warp-parallel heavy path is now cheap and this shortens the per-warp serial work in the main kernel. The heavy-group grid rises from 2048 to 4096 blocks for more concurrency. Expected: a shorter main-kernel tail and better balance between the two kernels.

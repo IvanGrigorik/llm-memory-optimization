@@ -1,0 +1,1 @@
+Round-7 kernel (best so far, 0.541 ms) with one change: scale loads use the read-only path (__ldg) instead of the evict-first hint, while weights keep __ldcs. Block shape (128 threads, 4 warps x 4 columns), double-buffered 1024-wide shared-memory x chunks and register caps are unchanged. Expected: close to round 7; this is a final low-risk variant to check the scale cache hint.

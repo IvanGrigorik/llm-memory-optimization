@@ -1,0 +1,1 @@
+Round 2 layout (128x256 tile, 8 warps of 64x64, split-K=4, last-block reduction) with BK=64 and a 2-stage cp.async pipeline. Halves the __syncthreads count per MAC, which cuts the barrier stall of about 10%. Two 48 KB stages keep 96 KB smem and one block per SM. Swizzled ldmatrix is conflict-free for both A (128 B rows) and B. Expect a few percent from the barrier reduction.

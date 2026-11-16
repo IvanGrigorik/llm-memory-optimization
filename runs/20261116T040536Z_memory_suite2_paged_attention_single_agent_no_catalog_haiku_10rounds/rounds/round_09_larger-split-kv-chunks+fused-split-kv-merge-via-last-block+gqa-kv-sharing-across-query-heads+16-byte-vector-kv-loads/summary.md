@@ -1,0 +1,1 @@
+Fused-merge kernel (last-block combine, shared-memory page table, 8x16-lane groups sharing K/V across 4 query heads, 16B loads) with 4096-token split-KV chunks, continuing the trend from 1024 to 2048 chunks that reduced block count and per-block overhead. Expected to help again if fixed per-block cost still dominates; the tail gets coarser, so this may be the turning point.

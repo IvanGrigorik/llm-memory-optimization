@@ -1,0 +1,1 @@
+Builds on the fastest round (round 6): 128x256x64 block tile, 8 warps of 64x64, mma.sync m16n8k16, ldmatrix swizzled loads and a 2-stage cp.async pipeline. Two changes: the K loop is unrolled by two so each pipeline stage index is compile-time, and GROUP_M goes from 16 to 32 for rasterization locality. Expect a small gain from simpler address math and scheduling.

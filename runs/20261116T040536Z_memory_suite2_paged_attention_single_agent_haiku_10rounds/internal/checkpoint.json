@@ -1,0 +1,386 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "complete",
+  "spec": {
+    "id": "memory_paged_attention",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/paged_attention",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "canonical_b64_h32_kv8_seed7",
+        "size": 64,
+        "seed": 7
+      },
+      {
+        "id": "tiny_b1_len1_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "mha_b3_h4_partial_pages_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "mqa_b2_h16_kv1_seed13",
+        "size": 2,
+        "seed": 13
+      },
+      {
+        "id": "long_b1_len65536_seed17",
+        "size": 65536,
+        "seed": 17
+      },
+      {
+        "id": "gqa_b8_h8_kv2_len2048_seed19",
+        "size": 8,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "canonical_b64_h32_kv8",
+        "size": 64,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "paged_attention_kernel",
+    "atol": 3e-05,
+    "rtol": 0.001,
+    "description": "Decode attention over a paged KV cache: 64 sequences x 32 query heads (8 KV heads, grouped-query), head dim 128, 16-token pages, context lengths random in [1, 16384] (~615K tokens, ~2.5 GB of FP16 K and V).",
+    "provenance": "Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite 2.",
+    "contract": {
+      "interface": "launch_paged_attention(const __half* q, const __half* k_cache, const __half* v_cache, const int* block_table, const int* seq_lens, float* out, int batch, int num_q_heads, int num_kv_heads, int max_pages_per_seq, float scale, cudaStream_t stream)",
+      "semantics": "For each sequence b and query head h, with kv = h / (num_q_heads / num_kv_heads) and L = seq_lens[b]: s_t = scale * dot(q[b][h], K_t), out[b][h] = sum_t softmax(s)_t * V_t over tokens t < L. Token t of sequence b lives in physical page p = block_table[b * max_pages_per_seq + t / 16], slot t % 16; K_t = k_cache[((p * 16 + t % 16) * num_kv_heads + kv) * 128 + d], same layout for V. q and out are [batch][num_q_heads][128]. scale = 1/sqrt(128).",
+      "dtype": "q, K and V are FP16, out is FP32. Use FP32 (or wider) softmax statistics and accumulation; FP16 probabilities in the P*V product are fine. Inputs must stay unchanged and every output must be written.",
+      "supported_sizes": "HEAD_DIM = 128 and PAGE_SIZE = 16 are fixed. Timed: batch 64, 32 query heads, 8 KV heads, lengths uniform in [1, 16384], max_pages_per_seq 1024. Correctness also covers batch 1 with length 1, batch 3 with 4 heads (MHA) and lengths 17, 1, 33, batch 2 with 16 query heads on 1 KV head (MQA) and lengths 16384, 5, batch 1 with one 65536-token sequence (max_pages_per_seq 4096), and batch 8 with 8/2 heads and lengths up to 2048. Lengths are read from seq_lens on the device; num_q_heads is a multiple of num_kv_heads.",
+      "observable_outputs": "Every output is compared with a double-precision CPU softmax: |out - ref| <= 3e-5 + 1e-3 * |ref|, out is NaN-filled first, and inputs must be unchanged. Physical pages are shuffled; block-table entries past a sequence's last page are -1, and slots past its length (and spare pages) hold K = 0, V = 1000, so reading them fails the check. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.",
+      "cache_policy": "The canonical K and V cache (~2.5 GB) is far above the 96 MiB L2.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_paged_attention on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define launch_paged_attention and paged_attention_kernel and include its own headers. launch_paged_attention may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.",
+      "restrictions": "Only kernel.cuh may change. Preserve the launch_paged_attention interface and the literal paged_attention_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions. Lengths and page placement differ between seeds."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_paged_attention.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "anthropic/claude-haiku-5-5",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 32768,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 3,
+        "initial_delay_seconds": 1,
+        "delay_step_seconds": 2,
+        "max_delay_seconds": 30
+      },
+      "input_cost_per_million": 0.1,
+      "output_cost_per_million": 0.5
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "profiler_guided",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": true
+    },
+    "method": "single_agent",
+    "agent_steps": {
+      "finder": 50,
+      "fixer": 50,
+      "single_agent": 150
+    },
+    "limits": {
+      "max_rounds": 10,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 10,
+      "batches": 5,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "904bdca59cb79d1001cd19f6f90101352fa9c470c534ccfb0606edb2b3f0c547"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_00/source",
+    "source_hash": "37555761c80892645f6136f89730b90459f1996015dc34d6627d45e40fac6ed5"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 11.309567900000001,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_00/source",
+      "source_hash": "37555761c80892645f6136f89730b90459f1996015dc34d6627d45e40fac6ed5",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_missing-reuse+unvectorized-loads+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Missing reuse",
+        "Unvectorized loads",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Split-K restructure of paged decode attention. Block = (1024-token chunk, kv head with up to 4 query heads, sequence), 128 threads as 8 token groups x 16 threads each handling 8 dims (16 B vector loads of K and V). K/V are loaded once per kv head instead of once per query head (GQA reuse, 4x less traffic). Scores reduced with 16-lane xor shuffles, per-group online softmax, merged in shared memory, then a combine kernel merges chunk partials (static device scratch). Unroll 2 tokens per group for memory-level parallelism. Expect ~3-4x speedup, approaching DRAM bandwidth limits.",
+      "error": null,
+      "ms": 2.58457589,
+      "speedup_vs_baseline": 4.141337072520629,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_01/attempt-1/source",
+      "source_hash": "1469f24e983b0a40b840b0d17549711aa3e700fc707e56f89971f8722220fd28",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_01/attempt-1/build/kernel"
+    },
+    {
+      "round": 2,
+      "name": "round_02_missing-reuse+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Missing reuse",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 1 structure with a smaller chunk: 512-token minimum chunk (instead of 1024), so the timed case gets 32 chunks per sequence and about twice as many blocks. This balances the random lengths across the 142 SMs and shortens the tail. Still K/V read once per kv head with 16 B loads, 8 token groups x 16 threads, two tokens in flight per group, and chunk partials merged by a combine kernel. Expect a few percent gain since DRAM is already near 96% of peak.",
+      "error": null,
+      "ms": 2.61939192,
+      "speedup_vs_baseline": 4.189613519156003,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_02/attempt-1/source",
+      "source_hash": "2af853a14fb47c1f2503e7cc37431adce2a300e105bd0c799f419a2a1511bafb",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_02/attempt-1/build/kernel"
+    },
+    {
+      "round": 3,
+      "name": "round_03_exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 1 kernel (1024-token chunks, K/V read once per kv head, 16 B loads, 8 token groups x 16 threads) with a launch-bounds hint of 6 blocks per SM (about 80 registers) instead of 4. The aim is more loads in flight to push achieved DRAM bandwidth beyond the current ~870 GB/s. Chunk merge and combine unchanged.",
+      "error": null,
+      "ms": 2.73958409,
+      "speedup_vs_baseline": 4.083720587675043,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_03/attempt-1/source",
+      "source_hash": "62817e55bb5541f9ea94f1601bdcdd12abe336ac2820f4aa04ad3a03028d8755",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_03/attempt-1/build/kernel"
+    },
+    {
+      "round": 4,
+      "name": "round_04_exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 1 kernel with 4 tokens per token group in flight (PA_UNROLL=4, was 2). Each thread issues 8 independent 16 B loads (K and V for 4 tokens) before compute, to raise bytes in flight and push DRAM throughput past the ~870 GB/s of round 1. Other structure unchanged: 1024-token chunks, K/V read once per kv head for up to 4 query heads, 16-lane shuffle reduction, shared-memory merge, combine kernel.",
+      "error": null,
+      "ms": 2.59174395,
+      "speedup_vs_baseline": 4.327483160518229,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_04/attempt-1/source",
+      "source_hash": "9bcc1725202a0ee23a206f0f56e1a3d6f9f909c959525dcb0a2ea921d8e2d998",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_04/attempt-1/build/kernel"
+    },
+    {
+      "round": 5,
+      "name": "round_05_exposed-load-latency-synchronous-loads+missing-reuse",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 4 kernel with a 2048-token minimum chunk (was 1024). Timed case gets 8 chunks per sequence, so half as many blocks and partial rows, less combine work, and longer per-block streams. K/V still read once per kv head for up to 4 query heads, with 16 B loads, 4 tokens per group in flight, and a shared-memory merge plus combine kernel. Expected to be close to round 4 or slightly faster if streaming efficiency dominates over tail balance.",
+      "error": null,
+      "ms": 2.5804801,
+      "speedup_vs_baseline": 4.419853499354636,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_05/attempt-1/source",
+      "source_hash": "343b7b35a84c089d15a1e61c4c9517cf6e44463b57b57a3ebd2701cd686a531a",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_05/attempt-1/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_exposed-load-latency-synchronous-loads+missing-reuse",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 5 kernel (2048-token chunks, 4 tokens per group in flight, K/V read once per kv head for up to 4 query heads) with K and V loaded through __ldcs streaming cache hints. Each KV byte is read exactly once, so cache-allocation hints should keep L2 free for the small block-table and partial traffic and may modestly improve DRAM streaming efficiency. Expected to land within a few percent of round 5.",
+      "error": null,
+      "ms": 2.54374409,
+      "speedup_vs_baseline": 4.3311022493618845,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_06/attempt-1/source",
+      "source_hash": "1944492244bb31b575859eefa713b6e5fb4168bae579a87a160270c1084faaee",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_06/attempt-1/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_exposed-load-latency-synchronous-loads+missing-reuse",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 6 kernel with a 4096-token minimum chunk (was 2048). The timed case gets 4 chunks per sequence and 2048 blocks, further cutting block launch and partial traffic. Risk: a coarser tail with random lengths. K/V still read once per kv head for up to 4 query heads with __ldcs 16 B loads, 4 tokens per group in flight, and the shared-memory merge plus combine kernel.",
+      "error": null,
+      "ms": 2.58355188,
+      "speedup_vs_baseline": 4.359096477675532,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_07/attempt-1/source",
+      "source_hash": "e048a79676b6d001bd795419612240a9ab25985f67bd86c47399eee8ecfa434f",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_07/attempt-1/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_exposed-load-latency-synchronous-loads+missing-reuse",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 5 kernel (2048-token chunks, K/V read once per kv head for up to 4 query heads, __ldcs 16 B loads, shared-memory merge plus combine kernel) with 3 tokens per token group in flight instead of 4. This tests whether a smaller unroll lowers register pressure and raises the number of resident blocks per SM. Expected to be within a few percent of round 5.",
+      "error": null,
+      "ms": 2.54156804,
+      "speedup_vs_baseline": 4.51591443524762,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "4e2d4958d6437ab7646c449af5696f4c7ceef62b2f1a7481fd9eb6379421d645",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_exposed-load-latency-synchronous-loads+missing-reuse",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 8 kernel with the chunk reduced to 1024 tokens (minimum chunk 1024 instead of 2048), keeping 3 tokens per token group in flight and __ldcs streaming loads. Tests whether the finer tail balance of 1024-token chunks combines with the 3-token unroll. K/V read once per kv head for up to 4 query heads, with shared-memory merge and a combine kernel. Expected within a few percent of round 8.",
+      "error": null,
+      "ms": 2.53542399,
+      "speedup_vs_baseline": 4.563175210785949,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "2037000be8a63efb93a09187a1631e72ae51cce871b4c63b8b61af2fb50abaf5",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_09/attempt-1/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_exposed-load-latency-synchronous-loads+missing-reuse",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 9 configuration (1024-token chunks, 3 tokens per group in flight, K/V read once per kv head for up to 4 query heads, shared-memory merge plus combine kernel) with plain default-cached 16 B loads instead of __ldcs streaming hints. This is the final round; it checks whether the streaming hint helps or hurts at the best chunk size. Expected within noise of round 9.",
+      "error": null,
+      "ms": 2.58969593,
+      "speedup_vs_baseline": 4.255443321486781,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_10/attempt-1/source",
+      "source_hash": "e074eab586651934e9c12bc97c2e8943064e7b319cccb943b67abf4e008a966c",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T040536Z_memory_suite2_paged_attention_single_agent_haiku_10rounds/internal/rounds/round_10/attempt-1/build/kernel"
+    }
+  ],
+  "best": 9,
+  "round": 10,
+  "usage": {
+    "llm_calls": 17,
+    "gpu_invocations": 452,
+    "cost_usd": 0.15498289999999998,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 811.7732979420107,
+    "input_tokens": 1211694,
+    "output_tokens": 67627,
+    "reasoning_tokens": 21800,
+    "reasoning_tokens_reported_responses": 17,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "device": {
+    "sm_clock_khz": 2505000.0,
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "memory_bus_width_bits": 384.0,
+    "l2_cache_bytes": 100663296.0,
+    "blocks_per_sm_max": 24.0,
+    "registers_per_sm": 65536.0,
+    "registers_per_thread_max": 255.0,
+    "shared_memory_per_block_bytes": 49152.0,
+    "shared_memory_per_block_optin_bytes": 101376.0,
+    "shared_memory_per_sm_bytes": 102400.0,
+    "threads_per_block_max": 1024.0,
+    "threads_per_sm_max": 1536.0,
+    "memory_clock_khz": 10001000.0,
+    "sm_count": 142.0,
+    "warp_size": 32.0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 10 optimization rounds"
+}

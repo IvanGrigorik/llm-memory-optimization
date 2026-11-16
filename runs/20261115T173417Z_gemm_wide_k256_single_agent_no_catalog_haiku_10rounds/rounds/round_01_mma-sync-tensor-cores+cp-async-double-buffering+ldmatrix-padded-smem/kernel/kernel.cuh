@@ -1,0 +1,126 @@
+// FP16 x FP16 -> FP32 GEMM, 32768x32768x256, mma.sync m16n8k16 with cp.async double buffering.
+#pragma once
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace gemm_baseline {
+constexpr int M = 32768, N = 32768, K = 256;
+constexpr int BM = 128, BN = 128, BK = 32, THREADS = 256, STAGES = 2;
+constexpr int A_LD = BK + 8;         // 40 halves, conflict-free ldmatrix
+constexpr int B_LD = BN + 8;         // 136 halves
+constexpr int A_STAGE = BM * A_LD;
+constexpr int B_STAGE = BK * B_LD;
+static_assert(M % BM == 0 && N % BN == 0 && K % BK == 0, "shape must tile evenly");
+}  // namespace gemm_baseline
+
+__device__ __forceinline__ uint32_t smem_u32(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void cp_async16(uint32_t dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int n>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(n)); }
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr) : "memory");
+}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr) : "memory");
+}
+__device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Each block computes a 128x128 tile; 8 warps in a 2x4 layout, each warp 64x32.
+__global__ void __launch_bounds__(gemm_baseline::THREADS, 2) gemm_kernel(const __half* __restrict__ A,
+                                                                         const __half* __restrict__ B,
+                                                                         float* __restrict__ C) {
+    using namespace gemm_baseline;
+    __shared__ __align__(128) __half As[STAGES][A_STAGE];
+    __shared__ __align__(128) __half Bs[STAGES][B_STAGE];
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int bm = blockIdx.y * BM, bn = blockIdx.x * BN;
+
+    auto load_stage = [&](int buf, int k0) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {  // A: 128 rows x 4 chunks of 8 halves
+            const int q = tid + t * THREADS;
+            const int r = q >> 2, c = (q & 3) * 8;
+            cp_async16(smem_u32(&As[buf][r * A_LD + c]), A + (size_t)(bm + r) * K + k0 + c);
+        }
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {  // B: 32 rows x 16 chunks of 8 halves
+            const int q = tid + t * THREADS;
+            const int r = q >> 4, c = (q & 15) * 8;
+            cp_async16(smem_u32(&Bs[buf][r * B_LD + c]), B + (size_t)(k0 + r) * N + bn + c);
+        }
+    };
+
+    float acc[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+    load_stage(0, 0);
+    cp_async_commit();
+    for (int kt = 0; kt < K / BK; ++kt) {
+        const int cur = kt & 1;
+        if (kt + 1 < K / BK) load_stage(cur ^ 1, (kt + 1) * BK);
+        cp_async_commit();
+        cp_async_wait<1>();
+        __syncthreads();
+
+        const __half* as = &As[cur][0];
+        const __half* bs = &Bs[cur][0];
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint32_t af[4][4];
+            uint32_t bf[4][2];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                ldmatrix_x4(af[i], smem_u32(as + (wm * 64 + i * 16 + (lane & 15)) * A_LD + kk + (lane >> 4) * 8));
+#pragma unroll
+            for (int jp = 0; jp < 2; ++jp)
+                ldmatrix_x4_trans(bf[2 * jp][0], bf[2 * jp][1], bf[2 * jp + 1][0], bf[2 * jp + 1][1],
+                                  smem_u32(bs + (kk + (lane & 15)) * B_LD + wn * 32 + jp * 16 + (lane >> 4) * 8));
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) mma16816(acc[i][j], af[i], bf[j][0], bf[j][1]);
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: accumulators straight to global with 8-byte streaming stores.
+    // Each warp writes 8 rows x 32 bytes per instruction (full sectors).
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = bm + wm * 64 + i * 16 + (lane >> 2);
+            const int c = bn + wn * 32 + j * 8 + (lane & 3) * 2;
+            __stcs(reinterpret_cast<float2*>(C + (size_t)r * N + c), make_float2(acc[i][j][0], acc[i][j][1]));
+            __stcs(reinterpret_cast<float2*>(C + (size_t)(r + 8) * N + c), make_float2(acc[i][j][2], acc[i][j][3]));
+        }
+}
+
+inline void launch_gemm(const __half* A, const __half* B, float* C, cudaStream_t stream) {
+    using namespace gemm_baseline;
+    const dim3 grid(N / BN, M / BM);
+    gemm_kernel<<<grid, THREADS, 0, stream>>>(A, B, C);
+}

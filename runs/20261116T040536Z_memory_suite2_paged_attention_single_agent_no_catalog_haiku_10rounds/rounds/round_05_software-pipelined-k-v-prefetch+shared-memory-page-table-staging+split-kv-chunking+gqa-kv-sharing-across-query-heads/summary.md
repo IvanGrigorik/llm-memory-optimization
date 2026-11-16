@@ -1,0 +1,1 @@
+Round-4 kernel (1024-token chunks, shared-memory page table, 8x16-lane groups sharing KV across 4 query heads, 16B loads) with software pipelining: the next 32-token iteration's K/V loads are issued before the current iteration's dot products and softmax, so memory latency overlaps compute. Occupancy bound set to 3 blocks per SM for the extra register double-buffer.

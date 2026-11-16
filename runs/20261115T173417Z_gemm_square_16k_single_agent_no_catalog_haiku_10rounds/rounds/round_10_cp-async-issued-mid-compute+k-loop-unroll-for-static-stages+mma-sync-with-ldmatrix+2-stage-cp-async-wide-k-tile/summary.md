@@ -1,0 +1,1 @@
+Round-9 kernel (128x256x64 block tile, 8 warps of 64x64, mma.sync m16n8k16, ldmatrix swizzled loads, 2-stage cp.async of 96 KB, K loop unrolled by two, GROUP_M=16, B-first loads). The only change is that the next stage's cp.async copies are issued between the two k16 steps, not before them. The copies still go to the stage freed by the barrier. Expect a small change either way.

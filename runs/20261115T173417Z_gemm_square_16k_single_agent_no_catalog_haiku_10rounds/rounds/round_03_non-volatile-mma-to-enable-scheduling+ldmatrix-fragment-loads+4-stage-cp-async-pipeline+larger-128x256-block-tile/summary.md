@@ -1,0 +1,1 @@
+Same 128x256x32 tile, 8 warps (2x4, 64x64 per warp), 4-stage cp.async pipeline and swizzled ldmatrix layout as the fastest round. The only change is making the mma.sync asm non-volatile, so the compiler can schedule fragment loads and MMAs together and reduce issue stalls. Expect a few percent gain in tensor-pipe utilization.

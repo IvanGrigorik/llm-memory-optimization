@@ -1,0 +1,1 @@
+Round-6 best configuration (128x256x64 block tile, 8 warps of 64x64, mma.sync m16n8k16, ldmatrix swizzled loads, 2-stage cp.async, 96 KB smem) with the K loop unrolled by two for compile-time stage indices. GROUP_M is back at 16, which had the lower DRAM traffic. Expect a small gain over round 6 from simpler address math.

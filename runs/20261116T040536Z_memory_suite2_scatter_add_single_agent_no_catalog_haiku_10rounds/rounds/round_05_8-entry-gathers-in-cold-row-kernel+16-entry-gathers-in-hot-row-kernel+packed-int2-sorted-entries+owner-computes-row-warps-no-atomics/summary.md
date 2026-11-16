@@ -1,0 +1,1 @@
+Builds on round 4 (3.58 ms, fastest). Only change: the cold-row kernel issues 8 float4 gathers per batch instead of 4, so more grad rows are in flight per warp. The sort phases and hot-row kernel (16-entry batches) are unchanged. Expected gain is small; the cold path already runs near DRAM peak.

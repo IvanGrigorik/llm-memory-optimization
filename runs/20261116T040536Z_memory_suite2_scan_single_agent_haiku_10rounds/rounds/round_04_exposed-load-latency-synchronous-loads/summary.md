@@ -1,0 +1,1 @@
+Same kernel as round 3 (single-pass look-back, 8192-element tiles, epoch-tagged static status, no per-call memset or allocation). Only change: __launch_bounds__(512,3) to cap registers near 40 so 3 blocks (1536 threads) fit per SM instead of 2, raising in-flight loads and warp occupancy from ~51%. Risk: some register spills; expected gain a few percent toward DRAM peak.

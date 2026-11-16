@@ -1,0 +1,1 @@
+Round 5 single-pass look-back scan (512 threads, 4 uint4 per thread, 8192-element tiles, 2 blocks/SM, epoch-tagged static status). The only change is the input loads use the read-only path (__ldg) instead of __ldcs. Status polls stay volatile, which fixed the round 10 correctness failure. The expected effect is small; round 5 remains the speed reference.

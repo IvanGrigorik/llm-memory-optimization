@@ -1,0 +1,1 @@
+Combines round 8's persistent grid (about 6 blocks per SM, next-tile prefetch) with round 6's bounded per-thread row-piece sums and warp-cooperative long-piece reduction. Aim: shorten the per-chunk critical path and cut barrier waits (about 40% in round 8) caused by the longest piece in each warp. Warp-shuffle search and tile-based boundary handling are unchanged.

@@ -1,0 +1,1 @@
+Final round: round 9 design (128 columns per block, 8 warps x 16 columns, BK=64, 2-stage cp.async, 224 blocks, 2 per SM) with an L2 evict-first cache hint on the streamed B loads, so reused A stays in L2. Swizzled conflict-free ldmatrix and mma.sync m16n8k16 with FP32 accumulation. Expected effect: marginal, since DRAM is near its practical peak.

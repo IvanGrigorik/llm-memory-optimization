@@ -1,0 +1,1 @@
+Same kernel as the fastest round (round 5): 128x256x64 block tile, 8 warps of 64x64, mma.sync m16n8k16 with ldmatrix/ldmatrix.trans, XOR-swizzled 2-stage cp.async pipeline (96 KB). Only change: GROUP_M raised from 8 to 16 for a wider L2-friendly rasterization group. Expect small or no change, since DRAM traffic is already low.

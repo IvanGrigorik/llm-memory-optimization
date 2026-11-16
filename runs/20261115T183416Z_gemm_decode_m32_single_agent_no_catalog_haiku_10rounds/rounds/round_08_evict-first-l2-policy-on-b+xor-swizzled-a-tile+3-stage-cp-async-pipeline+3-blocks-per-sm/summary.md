@@ -1,0 +1,1 @@
+Round 7 kernel (3-stage cp.async, XOR-swizzled unpadded A tile, 4 warps × 32 columns, 3 blocks/SM) with the evict_first L2 policy on B loads, combining the round 6 and round 7 changes. Expected: parity with round 7 (about 0.538 ms), since the kernel is DRAM-bound.

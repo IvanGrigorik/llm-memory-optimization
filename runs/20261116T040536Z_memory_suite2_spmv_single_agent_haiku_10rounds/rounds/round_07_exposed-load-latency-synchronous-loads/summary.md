@@ -1,0 +1,1 @@
+Round 5 configuration (best so far, 3.09 ms) with the step unroll doubled from 8 to 16 chunks (512 nonzeros per step), so each warp keeps about 2x more col/value/x loads in flight. Heavy-group threshold back at 8192 and heavy-group grid at 2048, as in round 5. Expected: better latency hiding in the main loop; risk: higher register use may reduce occupancy.

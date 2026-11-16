@@ -1,0 +1,1 @@
+Same kernel as round 1 with 512-token split-KV chunks: finer work units to reduce tail imbalance across SMs (round 1 was 94.7% of DRAM peak, so the remaining gap is mainly the tail). Workspace and reduce kernel scale with chunk count; per-block early exit handles short sequences.

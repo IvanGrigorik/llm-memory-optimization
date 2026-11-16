@@ -1,0 +1,1 @@
+Decoupled look-back scan with 8192-element tiles built as 512 threads x 4 rows x 4 contiguous elements, so register pressure stays at 4 uint4 per thread (no spills, unlike the 8-row attempt). Launch bounds (512, 2). Same single-pass look-back, 16-byte loads and stores, and grow-only scratch buffer. Aims for more bytes in flight per block with fewer tiles and look-back steps.

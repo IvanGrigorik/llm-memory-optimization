@@ -1,0 +1,1 @@
+Round 9 configuration (1024-token chunks, 3 tokens per group in flight, K/V read once per kv head for up to 4 query heads, shared-memory merge plus combine kernel) with plain default-cached 16 B loads instead of __ldcs streaming hints. This is the final round; it checks whether the streaming hint helps or hurts at the best chunk size. Expected within noise of round 9.

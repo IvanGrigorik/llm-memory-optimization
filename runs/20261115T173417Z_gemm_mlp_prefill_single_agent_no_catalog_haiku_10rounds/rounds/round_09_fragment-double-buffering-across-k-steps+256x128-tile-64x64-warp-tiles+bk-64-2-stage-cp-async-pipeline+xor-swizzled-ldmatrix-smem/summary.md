@@ -1,0 +1,1 @@
+Round 6's best config (256x128 block tile, 4x2 warps of 64x64, BK=64, 2-stage cp.async, XOR-swizzled ldmatrix, group of 8 m-tiles) with fragment double-buffering across k16 steps, so the next step's ldmatrix overlaps the current MMAs. Tested on this tile for the first time. Expected: small change, within noise of round 6.

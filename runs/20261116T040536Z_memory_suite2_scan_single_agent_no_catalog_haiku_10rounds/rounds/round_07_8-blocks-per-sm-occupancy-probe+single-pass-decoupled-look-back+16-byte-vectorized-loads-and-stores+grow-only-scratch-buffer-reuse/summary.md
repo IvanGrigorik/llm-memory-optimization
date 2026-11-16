@@ -1,0 +1,1 @@
+Round-2 decoupled look-back scan (4096-element tiles, 256 threads, 4 rows of 4 contiguous elements per thread, 16-byte loads and stores, packed 64-bit status words, grow-only scratch buffer). Only change: launch bounds raised to 8 blocks per SM to test whether more resident blocks hide look-back latency. Expected gain is small; this is a probe of the occupancy limit.

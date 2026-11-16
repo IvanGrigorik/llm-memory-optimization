@@ -1,0 +1,1 @@
+Builds on round 2 (3.59 ms, fastest). Only change: the hot-row kernel issues 16 float4 gathers per batch instead of 8, so more grad loads are in flight per warp before the flush logic runs. The sort and cold-row kernels are unchanged. Expected gain is small; the cold kernel already runs near DRAM peak and most remaining overhead is the count, fill and scan phases.

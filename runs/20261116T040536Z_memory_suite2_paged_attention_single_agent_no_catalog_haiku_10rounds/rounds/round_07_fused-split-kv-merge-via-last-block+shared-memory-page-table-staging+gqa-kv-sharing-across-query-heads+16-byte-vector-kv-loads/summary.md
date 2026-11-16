@@ -1,0 +1,1 @@
+Round-4 structure (1024-token split-KV chunks, shared-memory page table, 8x16-lane groups sharing K/V across 4 query heads, 16B loads) with the chunk merge fused into the main kernel. The last block to finish a (sequence, head group) combines the partials, removing the second launch. Per-group counters are zeroed with a memset on the same stream each call.

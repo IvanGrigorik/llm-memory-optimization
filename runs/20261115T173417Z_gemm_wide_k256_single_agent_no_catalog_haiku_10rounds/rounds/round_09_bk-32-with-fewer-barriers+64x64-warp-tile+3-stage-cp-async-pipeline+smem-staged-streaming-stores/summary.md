@@ -1,0 +1,1 @@
+Keeps the round 7 design (128x256 block, 8 warps of 64x64, staged 16-byte streaming stores). Switches to BK=32 with a 3-stage cp.async pipeline in 81 KB dynamic smem. This halves the number of k-tile barriers (8 instead of 16), targeting the barrier and mio stalls. Two k16 steps per stage.

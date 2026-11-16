@@ -1,0 +1,1 @@
+Round 4 layout (128-column tiles, 4 warps × 32 columns, BK=32, mma.sync + ldmatrix). Changes: 3-stage cp.async pipeline, A tile unpadded with XOR chunk swizzle for conflict-free ldmatrix, about 33KB smem per block so 3 blocks fit per SM. Expected: about parity with round 4 (0.540 ms); tests whether extra resident blocks change DRAM behaviour.

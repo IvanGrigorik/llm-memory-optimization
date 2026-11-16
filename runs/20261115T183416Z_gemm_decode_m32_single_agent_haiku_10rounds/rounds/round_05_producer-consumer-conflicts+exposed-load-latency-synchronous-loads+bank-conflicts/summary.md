@@ -1,0 +1,1 @@
+Two-stage cp.async pipeline with BK=64 (B tile 64 k-rows x 64 cols, 8 KB per stage; A tile 32x64). Halves the number of __syncthreads per byte of B compared with round 1 and keeps 4 blocks per SM at 100 KB shared memory. Uses 128B swizzled rows (chunk ^ row&7) for conflict-free ldmatrix and ldmatrix.trans. Targets the barrier stalls (~26%) seen in round 1.

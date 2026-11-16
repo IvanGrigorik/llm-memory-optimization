@@ -1,0 +1,1 @@
+Same decoupled look-back scan with a larger tile: 8192 elements per block (256 threads, 8 rows of 4 contiguous elements each), so more bytes are in flight per block and there are half as many tiles and look-back steps. Launch bounds (256, 4) allow up to 64 registers. Scratch buffer stays grow-only across calls.

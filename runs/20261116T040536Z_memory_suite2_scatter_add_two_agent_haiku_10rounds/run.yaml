@@ -1,0 +1,205 @@
+layout_version: 3
+benchmark:
+  id: memory_scatter_add
+  source_dir: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/scatter_add
+  editable_paths:
+  - kernel.cuh
+  build:
+  - nvcc
+  - -O3
+  - -lineinfo
+  - -std=c++17
+  - -arch={cuda_arch}
+  - -Xcompiler
+  - -fopenmp
+  - '{source_dir}/driver.cu'
+  - -o
+  - '{binary}'
+  run:
+  - '{binary}'
+  - --mode
+  - '{mode}'
+  - --size
+  - '{size}'
+  - --seed
+  - '{seed}'
+  - --warmups
+  - '{warmups}'
+  - --samples
+  - '{samples}'
+  correctness_cases:
+  - id: canonical_4M_into_1M_zipf_seed7
+    size: 4194304
+    seed: 7
+  - id: tiny_1_into_1_seed5
+    size: 1
+    seed: 5
+  - id: uniform_1000_into_7_seed11
+    size: 1000
+    seed: 11
+  - id: constant_1M_into_one_of_100_seed13
+    size: 1048576
+    seed: 13
+  - id: uniform_1M_into_4M_seed17
+    size: 1000000
+    seed: 17
+  - id: zipf_100003_into_5000_seed19
+    size: 100003
+    seed: 19
+  performance_cases:
+  - id: canonical_4M_into_1M_zipf
+    size: 4194304
+    seed: 23
+  kernel_name: scatter_add_kernel
+  atol: 0.0
+  rtol: 0.0
+  description: 'Scatter-add with duplicate indices (embedding-bag backward): 4194304
+    rows of 128 float32 (2 GiB of grad) added into a 1048576 x 128 table (512 MiB)
+    by Zipf(1.1)-distributed indices; the hottest row receives ~517K rows.'
+  provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written
+    for the memopt memory suite 2.
+  contract:
+    interface: launch_scatter_add(const float* grad, const int* index, float* table,
+      long long n, int num_rows, cudaStream_t stream)
+    semantics: 'grad is [n][128], index has n entries in [0, num_rows), table is [num_rows][128].
+      table[r][d] = sum of grad[i][d] over every i with index[i] == r; rows that no
+      index hits are 0. table starts with garbage: the launch must clear it and recompute
+      it on every call.'
+    dtype: float32 grad and table, int32 index. Values are chosen so float32 sums
+      are exact in any order. Inputs must stay unchanged.
+    supported_sizes: 'The row width 128 is fixed. Timed: n = 4194304 into 1048576
+      rows, Zipf(1.1) ranks mapped to rows by a fixed permutation (hot rows are not
+      adjacent). Correctness also covers 1 into 1, 1000 uniform into 7, 1048576 all
+      into one row of 100, 1000000 uniform into 4000000 (most rows empty) and 100003
+      Zipf into 5000. size selects the workload from the driver''s fixed table; n
+      and num_rows are passed at run time and are arbitrary.'
+    observable_outputs: Every table element is compared exactly with a CPU sum after
+      two back-to-back launches (the second must not add to the first), and inputs
+      must be unchanged. A 2048-value sample is also compared with the baseline kernel.
+    timing: CUDA events on the supplied stream around each launch; ten warmups and
+      paired batches versus the baseline (round 0). Allocation and input generation
+      are excluded. The table clear is inside the timed launch.
+    cache_policy: Canonical grad (2 GiB) and table (512 MiB) are far above the 96
+      MiB L2.
+    build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data,
+      calls launch_scatter_add on a non-default stream and checks results. One translation
+      unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler
+      -fopenmp driver.cu (OpenMP is for the driver''s CPU reference), with no -rdc
+      or extra library. kernel.cuh must define launch_scatter_add and scatter_add_kernel
+      and include its own headers. launch_scatter_add may launch several kernels and
+      use temporary device memory it allocates and frees, as long as all work stays
+      on the supplied stream.'
+    restrictions: Only kernel.cuh may change. Preserve the launch_scatter_add interface
+      and the literal scatter_add_kernel name of the main kernel. Do not call cuSPARSE,
+      CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver,
+      shapes, distributions, timing or checks, do not cache results between calls,
+      and do not special-case particular input values or distributions. The index
+      distribution differs between cases and seeds; do not assume it.
+  manifest_path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_scatter_add.yaml
+config:
+  model:
+    model_id: anthropic/claude-haiku-5-5
+    api_key_env: ANTHROPIC_API_KEY
+    stream: true
+    timeout: 120
+    max_tokens: 32768
+    reasoning_effort: high
+    retries:
+      enabled: true
+      max_attempts: 3
+      initial_delay_seconds: 1
+      delay_step_seconds: 2
+      max_delay_seconds: 30
+    input_cost_per_million: 0.1
+    output_cost_per_million: 0.5
+  cuda_arch: sm_89
+  sanitizer: required
+  mode: profiler_guided
+  strategy_guidance:
+    source: memory_optimization_strategy.json
+    show_catalog: true
+  method: two_agent
+  agent_steps:
+    finder: 50
+    fixer: 50
+    single_agent: 150
+  limits:
+    max_rounds: 10
+    max_repairs: 3
+    max_llm_calls: 100000
+    max_gpu_invocations: 5000
+    max_wall_minutes: null
+    max_cost_usd: 20
+  timeouts:
+    build: 120
+    check: 600
+    timing: 180
+    profile: 600
+  timing:
+    warmups: 10
+    batches: 5
+    samples_per_batch: 20
+  profiling:
+    collect_systems: false
+hardware:
+  tools:
+    nvcc:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.venv/lib/python3.12/site-packages/nvidia/cu13/bin/nvcc
+      version: 'nvcc: NVIDIA (R) Cuda compiler driver
+
+        Copyright (c) 2005-2026 NVIDIA Corporation
+
+        Built on Fri_May_08_10:53:34_AM_PDT_2026
+
+        Cuda compilation tools, release 13.2, V13.2.86
+
+        Build cuda_13.2.r13.2/compiler.37953736_0'
+      returncode: 0
+    ncu:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/nsight-compute/nsight-compute-2026.1.1/ncu
+      version: 'NVIDIA (R) Nsight Compute Command Line Profiler
+
+        Copyright (c) 2018-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 37634170) (public-release)'
+      returncode: 0
+    nsys:
+      available: false
+      path: null
+    compute-sanitizer:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/sanitizer/bin/compute-sanitizer
+      version: 'NVIDIA (R) Compute Sanitizer
+
+        Copyright (c) 2020-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 38000597) (public-release)'
+      returncode: 0
+    nvidia-smi:
+      available: true
+      path: /usr/bin/nvidia-smi
+      version: 'NVIDIA-SMI version  : 595.99.02
+
+        NVML version        : 595.99
+
+        DRIVER version      : 595.99.02
+
+        CUDA Version        : 13.2'
+      returncode: 0
+  gpus:
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-7f2ae897-96ff-9468-693b-5edb72824d0f
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-d1387f31-7f66-4d45-b18f-d75d94401739
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  errors: []
+strategy_guidance:
+  prompt_set: memopt_prompts
+  source: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json
+  catalog_sha256: c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c
+  prompts_sha256: 904bdca59cb79d1001cd19f6f90101352fa9c470c534ccfb0606edb2b3f0c547

@@ -1,0 +1,1 @@
+Round 8 kernel (3-stage cp.async, XOR-swizzled unpadded A, 4 warps × 32 columns, 3 blocks/SM) with an explicit evict_last L2 policy on A and evict_first on B. Expected: parity with round 8 (about 0.538 ms), since the kernel is DRAM-bound; the test is whether pinning A in L2 reduces L2 traffic.

@@ -1,0 +1,1 @@
+Round-2 kernel (4096-element tiles, 256 threads, look-back, grow-only scratch buffer, launch bounds 256/6) with streaming cache hints: __ldcs for the read-once input and __stcs for the write-once output, to reduce L2 pollution and improve DRAM write efficiency.

@@ -1,0 +1,1 @@
+Builds on round 2 (cp.async 16-B loads, 2-stage pipeline, 128x128 tile, 8 WMMA warps, padded conflict-free epilogue scratch). Change: epilogue float4 stores use __stcs (streaming, evict-first) since C is write-once, to keep L2 capacity for the reused A/B tiles and reduce write-path pressure. Expected: small gain as the kernel is near DRAM write bandwidth.

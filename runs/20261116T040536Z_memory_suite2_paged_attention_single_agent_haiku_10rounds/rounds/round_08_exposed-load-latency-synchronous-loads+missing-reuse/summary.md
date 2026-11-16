@@ -1,0 +1,1 @@
+Round 5 kernel (2048-token chunks, K/V read once per kv head for up to 4 query heads, __ldcs 16 B loads, shared-memory merge plus combine kernel) with 3 tokens per token group in flight instead of 4. This tests whether a smaller unroll lowers register pressure and raises the number of resident blocks per SM. Expected to be within a few percent of round 5.

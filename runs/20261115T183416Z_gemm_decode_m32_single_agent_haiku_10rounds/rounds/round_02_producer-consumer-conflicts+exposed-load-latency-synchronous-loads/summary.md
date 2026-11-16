@@ -1,0 +1,1 @@
+Round 1 kernel with a 4-stage cp.async pipeline (was 3) to keep more B loads in flight. Shared memory is 24 KB + 1 KB reserved per block, so 4 blocks still fit per SM and all 448 blocks are resident. Expect a small gain from a fuller DRAM stream, since round 1 was already near 91% of peak.

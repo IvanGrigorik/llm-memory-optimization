@@ -1,0 +1,1 @@
+Deeper pipeline with static stage indices: 128x256 tile, 8 warps of 64x64, BK=32, 4-stage cp.async pipeline (96 KB smem) with prefetch distance 3, main loop unrolled by 4 so every stage index is a compile-time constant. Swizzled ldmatrix and split-K=4 with last-block reduction as in the best round. Expect the same static-index benefit with more latency hiding.

@@ -1,0 +1,1 @@
+Builds on round 9 (3.572 ms, fastest). Only change: hot-row warps cover 64 sorted positions (SA_SPAN) instead of 128, so each warp runs two 32-position batches. Everything else is unchanged. Expected effect is within noise; this is the final tuning step.

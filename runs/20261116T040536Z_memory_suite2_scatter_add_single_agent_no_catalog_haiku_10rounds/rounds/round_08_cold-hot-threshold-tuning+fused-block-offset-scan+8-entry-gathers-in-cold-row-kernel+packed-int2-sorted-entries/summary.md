@@ -1,0 +1,1 @@
+Builds on round 6 (3.574 ms, fastest). Only change: the cold/hot threshold SA_CH drops from 32 to 16, so rows with 17-32 entries use the hot path. The cold kernel still only sees rows with at most 16 entries, within its single-warp-shuffle limit of 32. Tests whether shorter per-warp cold loops and fewer cold rows help. Expected effect is small.

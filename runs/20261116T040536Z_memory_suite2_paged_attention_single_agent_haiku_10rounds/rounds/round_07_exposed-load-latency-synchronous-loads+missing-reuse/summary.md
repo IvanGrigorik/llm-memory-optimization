@@ -1,0 +1,1 @@
+Round 6 kernel with a 4096-token minimum chunk (was 2048). The timed case gets 4 chunks per sequence and 2048 blocks, further cutting block launch and partial traffic. Risk: a coarser tail with random lengths. K/V still read once per kv head for up to 4 query heads with __ldcs 16 B loads, 4 tokens per group in flight, and the shared-memory merge plus combine kernel.

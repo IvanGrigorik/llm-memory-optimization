@@ -1,0 +1,1 @@
+Round 1 configuration (64 columns per block, 4 warps, 3-stage cp.async, BK=32, swizzled ldmatrix, mma.sync m16n8k16) plus an L2 evict-first cache-hint policy on the streamed B loads, so the 448 MiB of B does not displace the reused 512 KB A matrix. Expected gain is small, since DRAM is already near its practical limit (~0.54 ms).

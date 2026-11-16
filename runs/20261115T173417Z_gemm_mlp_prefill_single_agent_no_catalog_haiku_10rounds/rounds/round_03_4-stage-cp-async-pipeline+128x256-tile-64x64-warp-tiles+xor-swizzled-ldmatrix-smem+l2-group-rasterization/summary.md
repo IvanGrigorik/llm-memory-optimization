@@ -1,0 +1,1 @@
+Same 128x256x32 tiling with 8 warps (64x64 warp tiles), but a 4-stage cp.async pipeline (96 KB dynamic smem, 1 block/SM). The deeper pipeline should hide more L2/DRAM latency and reduce barrier stalls seen in the 3-stage profile. Other parameters are unchanged.

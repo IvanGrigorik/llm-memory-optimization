@@ -1,0 +1,1 @@
+Builds on round 6 (3.574 ms, fastest). Only change: hot-row warps cover 128 sorted positions (SA_SPAN) instead of 256, doubling the number of hot warps and halving the serial work per warp. Everything else is unchanged. Expected effect is small; this is a tuning step.

@@ -1,0 +1,1 @@
+Best configuration so far (round 8): 128x256x64 block tile, 8 warps of 64x64, mma.sync m16n8k16, ldmatrix swizzled loads, 2-stage cp.async (96 KB), K loop unrolled by two, GROUP_M=16. Only change: stage loads issue the 32 KB B tile before the 16 KB A tile, so the larger transfer starts earliest. Expect a small change within run-to-run noise.

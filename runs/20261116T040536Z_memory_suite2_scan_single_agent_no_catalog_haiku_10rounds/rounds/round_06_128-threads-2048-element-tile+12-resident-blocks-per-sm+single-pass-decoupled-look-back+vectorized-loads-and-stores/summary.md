@@ -1,0 +1,1 @@
+Decoupled look-back scan with 2048-element tiles built from 128 threads x 4 rows x 4 elements, so up to 12 blocks are resident per SM (launch bounds 128/12). Same vectorized loads and stores, packed status words, and grow-only scratch buffer. Tests whether more, smaller blocks improve latency hiding and DRAM overlap over the 256-thread version.

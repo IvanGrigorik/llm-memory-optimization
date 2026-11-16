@@ -1,0 +1,1 @@
+Builds on round 7 (best so far: 128x256 block tile, 8 warps of 64x64, padded epilogue with float4 row-segment stores). Change: 3-stage cp.async pipeline (wait_group 2, loads issued two K-chunks ahead) in about 81 KB of dynamic smem, one block per SM. Expected: deeper overlap of global loads with WMMA compute, reducing the barrier and long-scoreboard stalls seen in round 7.

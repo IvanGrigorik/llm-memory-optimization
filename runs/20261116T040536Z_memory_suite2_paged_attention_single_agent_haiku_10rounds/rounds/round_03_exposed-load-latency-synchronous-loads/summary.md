@@ -1,0 +1,1 @@
+Round 1 kernel (1024-token chunks, K/V read once per kv head, 16 B loads, 8 token groups x 16 threads) with a launch-bounds hint of 6 blocks per SM (about 80 registers) instead of 4. The aim is more loads in flight to push achieved DRAM bandwidth beyond the current ~870 GB/s. Chunk merge and combine unchanged.

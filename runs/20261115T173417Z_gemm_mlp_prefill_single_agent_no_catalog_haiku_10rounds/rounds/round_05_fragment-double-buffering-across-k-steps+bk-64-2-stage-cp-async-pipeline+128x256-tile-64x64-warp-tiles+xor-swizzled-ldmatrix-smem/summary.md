@@ -1,0 +1,1 @@
+Keeps the 128x256 tile, 64x64 warp tiles, BK=64 and 2-stage cp.async pipeline of the fastest round. Adds fragment double-buffering across k16 steps within each stage, so ldmatrix for the next step overlaps the current MMAs and the MIO latency is hidden. Expected to trim the scoreboard and MIO stalls seen with only two warps per SMSP.

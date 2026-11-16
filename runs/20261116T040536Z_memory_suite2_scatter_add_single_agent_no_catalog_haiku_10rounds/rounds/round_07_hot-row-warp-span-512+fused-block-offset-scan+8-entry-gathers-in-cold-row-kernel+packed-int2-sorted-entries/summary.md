@@ -1,0 +1,1 @@
+Builds on round 6 (3.574 ms, fastest). Only change: hot-row warps cover 512 sorted positions (SA_HOT_SPAN) instead of 256, halving the hot grid and the number of run flushes per row. Everything else is unchanged. Expected effect is within noise; this is a small tuning step rather than a structural change.

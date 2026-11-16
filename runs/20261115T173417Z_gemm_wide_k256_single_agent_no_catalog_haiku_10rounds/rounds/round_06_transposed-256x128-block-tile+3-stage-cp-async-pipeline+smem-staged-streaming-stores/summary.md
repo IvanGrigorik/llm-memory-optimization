@@ -1,0 +1,1 @@
+Transposes the round 4 tile to 256x128: 16 warps in a 4x4 layout, each 64x32, BK=16, 3-stage cp.async pipeline in dynamic smem (about 50 KB), smem-staged 16-byte streaming stores. Same per-warp work as round 4, but a different block-to-output mapping, so it tests whether tile orientation changes the output write pattern. Expected to be close to round 4.

@@ -1,0 +1,1 @@
+Same kernel as round 5 (mma.sync m16n8k16, 128x256x64 block tile, 8 warps of 64x64, 2-stage cp.async, swizzled ldmatrix, fragment double-buffering) with block grouping set to 16 M x 7 N tiles per group (112 blocks, close to the 142 SMs). Last grouping variant in the sweep; expected change is within run-to-run noise.

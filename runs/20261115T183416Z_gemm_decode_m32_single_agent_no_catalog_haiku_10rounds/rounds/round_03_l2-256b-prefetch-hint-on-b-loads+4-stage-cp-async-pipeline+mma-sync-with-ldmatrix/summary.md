@@ -1,0 +1,1 @@
+Round 2 kernel plus an L2::256B prefetch hint on the B cp.async loads, matching the 256B contiguous row segments. Everything else is unchanged: 128-column tiles, BK=32, 4-stage cp.async pipeline, mma.sync m16n8k16 with ldmatrix, 2 blocks/SM. Expected: a small DRAM-efficiency gain, if any.

@@ -1,0 +1,1 @@
+Round-8 best configuration (2048-token split-KV chunks, fused last-block merge, shared-memory page table, 8x16-lane groups sharing K/V across 4 query heads, 16B loads) with 8 tokens per group in flight and a 3-block occupancy bound, for more loads outstanding per SM.

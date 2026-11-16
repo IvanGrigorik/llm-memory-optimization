@@ -1,0 +1,1 @@
+Round 8: round 6 kernel (128x256x64 block tile, 8 warps at 64x64, 2-stage cp.async, conflict-free swizzled ldmatrix, 96 KB dynamic smem, direct float2 epilogue) with the raster group widened from 16 to 32 M-tiles. Single-parameter test of L2 locality across concurrently resident blocks. Round 6 (77.0 ms) remains the fastest; this round is kept only if it beats it.

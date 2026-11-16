@@ -1,0 +1,1 @@
+Round-1 structure (1024-token chunks, 8x16-lane groups, shared KV across 4 q heads) with 8 tokens per group in flight (16 x 16B loads per thread) and occupancy bound relaxed to 3 blocks/SM, raising bytes in flight per SM so DRAM stays closer to peak. Expected small gain on the remaining ~6% DRAM headroom.

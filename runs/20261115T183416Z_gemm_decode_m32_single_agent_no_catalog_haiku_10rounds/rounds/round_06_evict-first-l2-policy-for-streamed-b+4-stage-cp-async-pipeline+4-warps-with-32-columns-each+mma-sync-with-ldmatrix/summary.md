@@ -1,0 +1,1 @@
+Round 4 kernel (128-column tiles, 4 warps × 32 columns, BK=32, 4-stage cp.async, mma.sync + ldmatrix, 2 blocks/SM) with an evict_first L2 cache policy on the streamed B loads. A stays default-cached so its 512 KB is reused from L2 across blocks. Expected: small change; DRAM-bound at about 0.54 ms.

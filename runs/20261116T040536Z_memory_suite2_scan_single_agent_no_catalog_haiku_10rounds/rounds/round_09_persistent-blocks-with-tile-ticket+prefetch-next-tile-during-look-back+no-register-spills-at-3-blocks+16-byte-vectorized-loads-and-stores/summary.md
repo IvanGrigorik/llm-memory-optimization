@@ -1,0 +1,1 @@
+Persistent single-pass look-back scan with 3 blocks per SM (launch bounds 256, 3), which gives enough registers for the double-buffered tile without spilling. Grid = SMs x 3, atomic tile tickets, the next tile's 16-byte loads are issued before the current tile's look-back and stores, 4096-element tiles, grow-only scratch buffer.

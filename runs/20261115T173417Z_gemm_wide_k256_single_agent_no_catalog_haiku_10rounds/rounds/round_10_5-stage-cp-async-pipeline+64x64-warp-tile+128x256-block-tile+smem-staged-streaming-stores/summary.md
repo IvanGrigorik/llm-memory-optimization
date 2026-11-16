@@ -1,0 +1,1 @@
+Round 7 design (128x256 block, 8 warps of 64x64, BK=16, staged 16-byte streaming stores) with a deeper 5-stage cp.async pipeline in 73 KB dynamic smem. Adds more loads in flight to hide the barrier and L2 latency stalls. Expected to be close to round 7; this is the last round.

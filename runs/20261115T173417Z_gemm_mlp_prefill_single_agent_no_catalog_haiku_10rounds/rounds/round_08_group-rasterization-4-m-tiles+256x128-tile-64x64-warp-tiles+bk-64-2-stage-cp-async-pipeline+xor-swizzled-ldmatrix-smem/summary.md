@@ -1,0 +1,1 @@
+Same 256x128 block tile (4x2 warps, 64x64 warp tiles), BK=64, 2-stage cp.async pipeline and XOR-swizzled ldmatrix as the fastest round (round 6). Only change: rasterization group reduced from 8 to 4 m-tiles. Round 7 (group 16) was slower, so this checks the other side of the L2 panel-sharing trade-off. Expected: near round 6.

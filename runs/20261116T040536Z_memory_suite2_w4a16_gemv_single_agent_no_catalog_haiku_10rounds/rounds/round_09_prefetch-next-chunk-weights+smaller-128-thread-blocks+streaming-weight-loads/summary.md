@@ -1,0 +1,1 @@
+Round-7 kernel (128-thread blocks, 4 warps x 4 columns, evict-first weight loads, double-buffered shared-memory x chunks) plus register prefetch of the next chunk's weights and scales, so more DRAM loads are in flight per warp. Expected: better latency hiding; register use may rise, so spills need checking in the profile. Round 7 is the best so far (0.541 ms).

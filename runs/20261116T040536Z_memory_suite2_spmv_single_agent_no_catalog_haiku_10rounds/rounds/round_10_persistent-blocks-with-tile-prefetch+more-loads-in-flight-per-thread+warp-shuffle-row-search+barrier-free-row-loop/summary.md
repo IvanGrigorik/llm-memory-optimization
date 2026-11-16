@@ -1,0 +1,1 @@
+Round 8's persistent kernel (next-tile prefetch, warp-shuffle search, barrier-free row loop) with 16 elements per thread (tile 4096). Grid is 5 blocks per SM to match the register limit. Expected: more loads in flight per thread; round 8 remains the fallback if this is not faster.

@@ -1,0 +1,1 @@
+Test whether more resident warps help. Block tile 128x128x32 with 8 warps (4x2), each warp a 32x64 sub-tile (64 FP32 accumulators). A 3-stage cp.async pipeline (48 KB) fits two blocks per SM, giving 16 warps/SM. Keeps ldmatrix swizzles and grouped rasterization. Expect better latency hiding and barrier overlap, at the cost of more shared-memory fragment traffic per FLOP.

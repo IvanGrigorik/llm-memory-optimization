@@ -1,0 +1,1 @@
+Keeps the round 4 design (128x256 block tile, 16 warps of 64x32, BK=16, smem-staged 16-byte streaming stores). Raises the pipeline from 3 to 4 stages in dynamic shared memory (58 KB, opted in via cudaFuncSetAttribute), so about three k-tiles of loads are in flight. Targets the barrier and mio stalls, about 22% each in round 4.

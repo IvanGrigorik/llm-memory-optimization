@@ -1,0 +1,1 @@
+Round 3 kernel (best so far: single-pass look-back, 8192-element tiles, 2 blocks/SM, epoch-tagged static status) with cache hints: input loads use __ldcs and output stores use __stcs (streaming, evict-first). The aim is to keep status lines resident in L2 so the look-back chain stalls less. Register cap stays at 2 blocks/SM, avoiding the spills seen in round 4.

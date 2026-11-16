@@ -1,0 +1,1 @@
+Tests a 256x128 block tile (4x2 warps, each 64x64 warp tile) with BK=64 and a 2-stage cp.async pipeline in 96 KB dynamic smem, one block per SM. Same m16n8k16 mma.sync, ldmatrix, XOR swizzles and group rasterization as the fastest round. Expected to be close to round 4; this checks whether the A/B tile aspect ratio changes L2 reuse or barrier behavior.

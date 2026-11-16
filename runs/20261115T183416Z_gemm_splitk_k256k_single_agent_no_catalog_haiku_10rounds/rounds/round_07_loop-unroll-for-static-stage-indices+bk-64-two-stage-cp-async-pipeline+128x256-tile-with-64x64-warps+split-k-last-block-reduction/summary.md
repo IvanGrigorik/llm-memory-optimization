@@ -1,0 +1,1 @@
+Round 4 kernel (128x256 tile, 8 warps of 64x64, BK=64 two-stage cp.async, swizzled ldmatrix, split-K=4 with last-block reduction) with the main loop unrolled by two. Stage indices become compile-time constants, which removes modulo and branch overhead from the hot loop. Expect a small gain in issue efficiency.
