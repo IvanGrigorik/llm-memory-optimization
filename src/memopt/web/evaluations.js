@@ -9,12 +9,25 @@ const evalState = {tab:'evaluations', selected:null, comparison:[], runId:null};
 function msText(value) {return typeof value==='number'&&Number.isFinite(value)?`${value.toFixed(3)} ms`:'—';}
 
 // One item per round, with the speedup measured directly against round 0.
+// The speedup with the kernel's slowest and its fastest timed run, each against the median baseline time.
+// With several timed cases the two ends are geometric means over the cases, like the speedup itself.
+function speedupRange(perf) {
+  const cases=perf.cases?Object.values(perf.cases):[perf];
+  let low=0,high=0;
+  for(const item of cases){
+    if(!(item.baseline_ms>0&&item.min_ms>0&&item.max_ms>0))return null;
+    low+=Math.log(item.baseline_ms/item.max_ms);high+=Math.log(item.baseline_ms/item.min_ms);
+  }
+  return cases.length?[Math.exp(low/cases.length),Math.exp(high/cases.length)]:null;
+}
+
 function kernelEvaluations(run=state.run) {
   return [...run.rounds].sort((a,b)=>a.number-b.number).map(round=>{
     const results=round.results||{},perf=results.performance||{};
     const kind=round.number===0?'baseline':round.in_progress?'running':round.number===run.best?'accepted':results.correct?'rejected':'failed';
     return {id:`round-${round.number}`,short:`R${round.number}`,title:`Round ${round.number} · ${round.name.replace(/^round_\d+_/,'')}`,
       root:round.path+'/',total:typeof perf.speedup_vs_baseline==='number'?perf.speedup_vs_baseline:null,ms:perf.ms,
+      range:typeof perf.speedup_vs_baseline==='number'?speedupRange(perf):null,
       status:{baseline:'Original kernel',accepted:'Best so far',rejected:'Correct',failed:'Failed checks',running:'In progress'}[kind],kind,round,results};
   });
 }
@@ -28,7 +41,7 @@ function evaluationChart(items, context) {
   const comparing=context==='compare';
   const width=Math.max(900,items.length*60+100),height=360,left=66,right=24,top=34,bottom=58;
   const plotWidth=width-left-right,plotHeight=height-top-bottom,band=plotWidth/items.length;
-  const maximum=Math.max(1,...items.map(item=>item.total||0))*1.15;
+  const maximum=Math.max(1,...items.map(item=>Math.max(item.total||0,item.range?item.range[1]:0)))*1.15;
   const rough=maximum/5,power=10**Math.floor(Math.log10(rough));
   const step=([1,2,2.5,5,10].find(value=>value>=rough/power)||10)*power;
   const ceiling=Math.ceil(maximum/step)*step;
@@ -46,13 +59,14 @@ function evaluationChart(items, context) {
       const value=item.total,x=left+band*(index+.5),barWidth=Math.min(44,band*.62);
       const slot=comparing?evalState.comparison.indexOf(item.id):-1;
       const selected=comparing?slot>=0:item.id===evalState.selected;
-      const description=`${item.title}: ${value==null?'no speedup measurement':speed(value)+' over baseline'}, ${item.status}`;
+      const range=value==null?null:item.range,cap=Math.min(7,barWidth/4);
+      const description=`${item.title}: ${value==null?'no speedup measurement':speed(value)+' over baseline'+(range?` (slowest to fastest timed run: ${speed(range[0])} to ${speed(range[1])})`:'')}, ${item.status}`;
       return `<g class="evaluation-bar ${item.kind} ${selected?'selected':''}" data-eval-bar="${esc(item.id)}" data-chart-context="${context}" ${comparing?`data-comparison-slot="${slot<0?'':'AB'[slot]}"`:''} role="button" tabindex="0" aria-label="${esc(description)}" aria-pressed="${selected}">
         <title>${esc(description)}${item.ms==null?'':` · ${msText(item.ms)}`}</title>
         <rect class="chart-hit" x="${left+band*index+2}" y="${top-22}" width="${band-4}" height="${plotHeight+47}" rx="6"/>
         ${comparing?`<text class="chart-slot" x="${x}" y="${top-8}" text-anchor="middle">${slot<0?'':'AB'[slot]}</text>`:''}
         ${value==null?`<path class="chart-no-measurement ${item.kind}" d="M ${x-7} ${y(0)-15} l 14 14 M ${x+7} ${y(0)-15} l -14 14"/><text class="chart-bar-label" x="${x}" y="${y(0)-23}" text-anchor="middle">${item.kind==='failed'?'Failed':'Running'}</text>`
-          :`<rect class="chart-bar" x="${x-barWidth/2}" y="${y(value)}" width="${barWidth}" height="${plotHeight*value/ceiling}" rx="4"/><text class="chart-bar-label" x="${x}" y="${y(value)-10}" text-anchor="middle">${speed(value)}</text>`}
+          :`<rect class="chart-bar" x="${x-barWidth/2}" y="${y(value)}" width="${barWidth}" height="${plotHeight*value/ceiling}" rx="4"/>${range?`<path class="chart-range" d="M ${x} ${y(range[0])} V ${y(range[1])} M ${x-cap} ${y(range[0])} h ${2*cap} M ${x-cap} ${y(range[1])} h ${2*cap}"/>`:''}<text class="chart-bar-label" x="${x}" y="${y(range?Math.max(value,range[1]):value)-10}" text-anchor="middle">${speed(value)}</text>`}
         <text class="chart-iteration" x="${x}" y="${y(0)+23}" text-anchor="middle">${esc(item.short)}</text>
       </g>`;
     }).join('')}
@@ -161,11 +175,11 @@ function renderKernelEvaluations() {
   if(evalState.selected&&!items.some(item=>item.id===evalState.selected))evalState.selected=null;
   evalState.comparison=evalState.comparison.filter(id=>items.some(item=>item.id===id));
   const tabs=`<div class="eval-tabs" role="tablist">${[['evaluations','Evaluations'],['compare','Compare']].map(([key,label])=>`<button role="tab" data-eval-tab="${key}" aria-selected="${evalState.tab===key}" class="${evalState.tab===key?'active':''}">${label}</button>`).join('')}</div>`;
-  const legend=`<div class="chart-legend"><span><i class="legend-bar accepted" aria-hidden="true"></i> Best so far</span><span><i class="legend-bar rejected" aria-hidden="true"></i> Correct</span><span><i class="legend-failure" aria-hidden="true">×</i> Failed checks</span><span><i class="legend-baseline" aria-hidden="true"></i> Round 0 · 1×</span></div>`;
+  const legend=`<div class="chart-legend"><span><i class="legend-bar accepted" aria-hidden="true"></i> Best so far</span><span><i class="legend-bar rejected" aria-hidden="true"></i> Correct</span><span><i class="legend-failure" aria-hidden="true">×</i> Failed checks</span><span><i class="legend-range" aria-hidden="true"></i> Slowest to fastest timed run</span><span><i class="legend-baseline" aria-hidden="true"></i> Round 0 · 1×</span></div>`;
   let body;
   if(items.length<2&&evalState.tab==='compare')body='<div class="empty">Compare becomes available once a round finishes.</div>';
   else if(evalState.tab==='evaluations')
-    body=`${legend}${evaluationChart(items,'evaluations')}<p class="hint">Select a bar to see that round’s kernel code, summary and results below. Bars show the speedup over round 0. Use Tab, then Enter, to select with the keyboard.</p><section id="eval-selection" aria-live="polite">${'<div class="empty">Select a bar above to see its kernel code, checks and timings.</div>'}</section>`;
+    body=`${legend}${evaluationChart(items,'evaluations')}<p class="hint">Select a bar to see that round’s kernel code, summary and results below. Bars show the speedup over round 0, from median times; the line on each bar spans the speedup with the kernel\u2019s slowest and fastest timed run. Use Tab, then Enter, to select with the keyboard.</p><section id="eval-selection" aria-live="polite">${'<div class="empty">Select a bar above to see its kernel code, checks and timings.</div>'}</section>`;
   else
     body=`${legend}${evaluationChart(items,'compare')}<p class="hint">Select two bars: first A, then B. A third bar replaces B. Click a selected bar to deselect it.</p><div class="comparison-toolbar"><div id="comparison-selections" class="comparison-selections"></div><div class="comparison-actions"><button type="button" id="compare-swap">Swap A / B</button><button type="button" id="compare-clear">Clear selection</button></div></div><section id="eval-comparison" aria-live="polite"></section>`;
   node.innerHTML=`<div class="toolbar eval-toolbar"><h2>Kernel evaluations</h2>${tabs}</div><div class="eval-panel">${body}</div>`;
