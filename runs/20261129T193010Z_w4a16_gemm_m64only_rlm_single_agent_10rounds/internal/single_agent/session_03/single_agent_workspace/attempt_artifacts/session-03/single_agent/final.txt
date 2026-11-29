@@ -1,0 +1,11 @@
+`answer.json` is written and the run is complete.
+
+**Fastest round: 27 — 0.0512 ms, 105.9× over the 5.45 ms baseline.**
+
+What produced the win:
+- **Exact integer weight staging**: weights staged as `(q-8)` so one `mma` per k16 suffices, with a per-128-k group accumulator folded into the total using the exact FP16→FP32 group scale (`y = Σ_g s[c][g]·Σ_{k∈g} x·(q-8)`). Halved tensor, ldmatrix and staging work versus the earlier hi/lo-scaled-weight scheme while being more accurate.
+- **128-wide k tile** (a whole group): staging, addressing and barriers once per group, last tile peeled for a branch-free loop.
+- **80-column block tile**: n=11008 → exactly 138 blocks, one per SM, removing a ~19% work imbalance and cutting L2 x-tile re-reads 2.5×.
+- **Bit-cast half2 in the dequant** instead of `__halves2half2`, which the profile showed was emitting ~8 extra `PRMT` per packed word (13.08M vs 14.57M instructions).
+
+What didn't pay off: wider warp tiles with a k-split to cut ldmatrix traffic (r22/23/26/28, 91–102×), full double-buffering for one barrier per group (r25, 94×), and deferring the fold (r29/30, 82–87×) — the kernel is ultimately bound by the shared-memory/ldmatrix pipe, which round 27's layout feeds most evenly.

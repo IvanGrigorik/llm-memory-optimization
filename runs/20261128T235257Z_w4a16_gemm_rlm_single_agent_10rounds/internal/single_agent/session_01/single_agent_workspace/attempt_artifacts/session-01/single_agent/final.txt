@@ -1,0 +1,13 @@
+Done. `answer.json` is written.
+
+**Result: 0.0532 ms, 15.07× vs baseline — round 10 is the fastest.**
+
+What worked:
+1. **Weight repacking in `prepare_w4a16_weights`** — k16-chunk-major layout with word pairs interleaved, so a warp reads 32 neighbouring output columns coalesced and each lane's two words are one aligned 8-byte load.
+2. **Tensor cores (`mma.m16n8k16`, fp16 operands, fp32 accumulate)** — makes every product exact, so only summation order differs from the exact result.
+3. **Dequantize int4 directly into the mma B-fragment registers** (one `PRMT` + shift/LOP3 + one exact `HSUB2` with the `0x6400` magic per half) — the weights never touch shared memory, eliminating dequant traffic and all weight-tile bank conflicts.
+4. **Per-k-slice shared x tile** with 16-byte loads and a padded 136-half stride, k-stage templated (128 = one full scale group for m≤32, 64 for m>32 to stay under the 48 KB limit).
+5. **Contiguous warp groups splitting k** to keep parallelism at m=1 (8 warps/block, 2752–5504 blocks), partials reduced through a small shared buffer.
+6. **Per-128-k scale folded in fp32** rather than folded into the fp16 weights (which failed the 1-ulp tolerance).
+
+Three real bugs were found along the way by simulation and bisection: the packed-nibble k-order permutation, the warp-group mapping for k splits, and the single-buffered scale array racing with the prefetch.

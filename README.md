@@ -89,7 +89,7 @@ Round 0 is the original kernel: the controller builds, checks, times and profile
    5. compute-sanitizer passes.
 
    After a failure, Fixer gets the error, without the failing inputs, and repairs the kernel in the same conversation, up to `limits.max_repairs` times (default 3).
-4. **A correct kernel** is timed in alternating batches against round 0: 10 warmups, then 5 batches of 20 samples. Its speedup is the geometric mean of median ratios over the performance cases. It is then profiled. The fastest correct round becomes `best/`, and failed rounds are kept but can't be used as a base.
+4. **A correct kernel** is timed right after round 0, which is re-timed every round: each kernel gets 2 untimed warm-ups, then 20 timed runs. `results.json` reports the median, min and max of both. The speedup is round 0's median over the new kernel's median, combined across performance cases with a geometric mean. With `timing.batches` above 1, the two kernels alternate order in several batches. The kernel is then profiled. The fastest correct round becomes `best/`, and failed rounds are kept but can't be used as a base.
 
 | Agent | Tools (each takes a round number; 0 is the original) |
 |---|---|
@@ -115,6 +115,18 @@ The controller validates each JSON answer and sends any problem back as feedback
 - **Model turns:** `agent_steps.single_agent` (150) caps them for the whole conversation.
 - **Resume:** starts a new conversation from the rounds table and the fastest kernel.
 
+### RLM agents
+
+`rlm.enabled: true` (with `method: two_agent`) runs Finder and Fixer as RLM agents (`src/RLM_Agent_Core`, wired in `src/memopt/rlm.py`). Full explanation: [docs/rlm_two_agent.md](docs/rlm_two_agent.md). Rounds, checks, repairs, timing and the round folders stay the same. What changes is how each agent works:
+- **One model tool, `ipython`:** the agent runs Python in a persistent IPython kernel. Host tools are `await` functions inside it: Finder has `read_kernel`, `read_summary` and, in profiled runs, `profile_kernel`; Fixer has `read_kernel`, which returns the plain file so it can edit it in Python.
+- **Answers:** the agent writes `answer.json` in its workspace. It must match a per-round JSON Schema (Finder: a correct `base_round` and catalog strategies), then passes the usual controller checks. Fixer repairs continue in the same kernel, so its variables survive.
+- **Profiling on demand:** `profile_kernel(round)` runs `ncu --set full --import-source yes` on a correct round and saves `rounds/<round>/profile/profile.json`, with every raw metric (~1,700), the section values, Nsight Compute's rule findings and per-line CUDA/SASS counters. Finder gets a copy in its workspace and loads it with `json.load`. Repeat calls reuse the file. Correct rounds are no longer profiled automatically; round 0 still gets the summary profile, which supplies the hardware figures.
+- **Sandbox:** each kernel runs under Landlock and seccomp. It can read only system libraries and its own interpreter, can write only its workspace (`internal/rounds/round_NN/<role>_workspace/`), has no network and inherits none of the host's environment variables, so no API keys.
+- **Kernel interpreter:** `rlm.kernel_python` (default `.rlm-kernel/bin/python`) must be a separate venv with only `ipykernel` and `dill`, so the agent cannot run compilers or profilers from `.venv`. Create it with `scripts/setup_rlm_kernel.sh`. memopt itself needs `pip install -e '.[rlm]'`.
+- **Limits:** `agent_steps.finder`/`.fixer` is the hard turn limit per call; at 80% the agent is asked to finish. All model calls go through memopt's budget. `rlm.context_window` (128000) sets when older turns are summarized.
+- **Single agent:** with `method: single_agent`, one RLM agent runs the whole run. It calls `await submit_kernel(kernel, summary, strategies)`, `read_kernel`, `read_summary` and `profile_kernel` inside IPython; rounds open and close as in the non-RLM single agent. `agent_steps.single_agent` is the turn limit for the whole run. Prompt: `single_agent/system_rlm.md`. Example: `configs/w4a16_gemm_rlm/single_agent.yaml`.
+- **Traces:** `finder_trace.json`/`fixer_trace.json` in the usual format (`"engine": "rlm"`); the core's own event log is in each workspace's `attempt_artifacts/`.
+
 ### Strategy catalog
 
 `strategy_guidance.source` (default `memory_optimization_strategy.json`) is a JSON object keyed by strategy name, each with `"profiling signature"` and `"fix"`. It goes into every system prompt.
@@ -132,12 +144,14 @@ Defaults are in `src/memopt/default.yaml`.
 | Setting | Default | Notes |
 |---|---|---|
 | `method` | `two_agent` | or `single_agent` |
+| `rlm.enabled` | `false` | `true`: RLM agents ([RLM agents](#rlm-agents)). With `two_agent`, Finder and Fixer; with `single_agent` (catalog shown), one agent that calls `submit_kernel` from IPython |
 | `mode` | `profiler_guided` | or `source_only` |
 | `strategy_guidance.show_catalog` | `true` | `false` only with `single_agent` |
 | `model.reasoning_effort` | `high` | `none`/`low`/`medium`/`high`/`null` |
 | `model.stream` / `model.timeout` | `true` / `120` | with streaming, the timeout is seconds without new data |
 | `model.retries.max_attempts` | `3` | retries timeouts, 408, 429 and 5xx; waits 1 s, then 3 s, or `Retry-After` |
 | `cuda_arch` / `sanitizer` | `sm_80` / `required` | `sanitizer: "off"` must be quoted |
+| `timing` | `warmups: 2`, `batches: 1`, `samples_per_batch: 20` | per kernel and batch; runs before 2026-11-27 used 10 / 5 / 20 |
 | `agent_steps.finder` / `.fixer` / `.single_agent` | `50` / `50` / `150` | model responses per call (Fixer: per repair) |
 | `limits.max_rounds` / `.max_repairs` | `5` / `3` | rounds after round 0 |
 | `limits.max_llm_calls` / `.max_gpu_invocations` | `100000` / `500` | shared across agents, retries and rounds |
@@ -238,22 +252,25 @@ Five memory-bound kernels, each with a naive CUDA baseline and a PyTorch version
 ```bash
 SUITE=memory_suite2 CONFIG_ROOT=configs/memory_suite2 scripts/run_gemm_shapes.sh 0                     # DeepSeek
 SUITE=memory_suite2 CONFIG_ROOT=configs/memory_suite2/haiku LABEL=_haiku scripts/run_gemm_shapes.sh 1  # Haiku 5.5
+# No-profiling ablation: single agent, no catalog, mode: source_only (no Nsight Compute; the agent sees only source,
+# check results and timings; prompt single_agent/system_no_catalog_no_profile.md)
+SUITE=memory_suite2 CONFIG_ROOT=configs/memory_suite2 METHODS=single_agent_no_catalog_no_profile scripts/run_gemm_shapes.sh 1
 ```
 
 Best round, RTX 6000 Ada. "vs baseline" is the controller's paired timing. The torch columns use the post-run re-timing (up to ~10% different), so they don't divide exactly.
 
-| Benchmark | Model | vs baseline: Two agents | Single + catalog | Single, no catalog | vs torch.compile: Two agents | Single + catalog | Single, no catalog | vs eager: Two agents | Single + catalog | Single, no catalog |
-|---|---|---|---|---|---|---|---|---|---|---|
-| w4a16_gemv | DeepSeek | 18.80× | 18.95× | 18.62× | 9.12× | 9.14× | 8.96× | 75.95× | 76.10× | 74.59× |
-| | Haiku | 18.91× | 18.30× | 19.18× | 9.24× | 8.82× | 9.26× | 76.96× | 73.49× | 77.11× |
-| paged_attention | DeepSeek | 3.94× | 4.24× | 4.14× | 8.53× | 8.59× | 8.55× | 18.30× | 18.42× | 18.35× |
-| | Haiku | 4.21× | 4.56× | 4.35× | 8.45× | 8.81× | 8.44× | 18.12× | 18.91× | 18.11× |
-| scan | DeepSeek | 2.18× | 2.23× | 2.23× | 0.95× | 0.97× | 0.97× | 1.00× | 1.02× | 1.02× |
-| | Haiku | 2.27× | 2.28× | 2.27× | 0.99× | 0.96× | 0.99× | 1.04× | 1.02× | 1.04× |
-| spmv | DeepSeek | 2.21× | 2.06× | 2.00× | 1.05× | 0.98× | 0.97× | 1.05× | 0.98× | 0.96× |
-| | Haiku | 2.00× | 2.01× | 2.05× | 0.95× | 0.96× | 0.99× | 0.95× | 0.96× | 0.99× |
-| scatter_add | DeepSeek | 1.26× | 1.29× | 1.32× | 1.26× | 1.29× | 1.30× | 3.31× | 3.40× | 3.42× |
-| | Haiku | 1.37× | 1.41× | 1.37× | 1.37× | 1.42× | 1.31× | 3.62× | 3.74× | 3.46× |
+| Benchmark | Model | vs baseline: Two agents | Single + catalog | Single, no catalog | Single, no catalog, no profiling | vs torch.compile: Two agents | Single + catalog | Single, no catalog | Single, no catalog, no profiling | vs eager: Two agents | Single + catalog | Single, no catalog | Single, no catalog, no profiling |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| w4a16_gemv | DeepSeek | 18.80× | 18.95× | 18.62× | 19.35× | 9.12× | 9.14× | 8.96× | 9.34× | 75.95× | 76.10× | 74.59× | 77.58× |
+| | Haiku | 18.91× | 18.30× | 19.18× | 18.91× | 9.24× | 8.82× | 9.26× | 9.17× | 76.96× | 73.49× | 77.11× | 76.17× |
+| paged_attention | DeepSeek | 3.94× | 4.24× | 4.14× | 4.14× | 8.53× | 8.59× | 8.55× | 8.58× | 18.30× | 18.42× | 18.35× | 18.33× |
+| | Haiku | 4.21× | 4.56× | 4.35× | 4.36× | 8.45× | 8.81× | 8.44× | 8.61× | 18.12× | 18.91× | 18.11× | 18.39× |
+| scan | DeepSeek | 2.18× | 2.23× | 2.23× | 2.16× | 0.95× | 0.97× | 0.97× | 1.00× | 1.00× | 1.02× | 1.02× | 0.99× |
+| | Haiku | 2.27× | 2.28× | 2.27× | 1.89× | 0.99× | 0.96× | 0.99× | 0.87× | 1.04× | 1.02× | 1.04× | 0.86× |
+| spmv | DeepSeek | 2.21× | 2.06× | 2.00× | 1.96× | 1.05× | 0.98× | 0.97× | 0.93× | 1.05× | 0.98× | 0.96× | 0.93× |
+| | Haiku | 2.00× | 2.01× | 2.05× | 2.46× | 0.95× | 0.96× | 0.99× | 1.18× | 0.95× | 0.96× | 0.99× | 1.18× |
+| scatter_add | DeepSeek | 1.26× | 1.29× | 1.32× | 1.35× | 1.26× | 1.29× | 1.30× | 1.31× | 3.31× | 3.40× | 3.42× | 3.39× |
+| | Haiku | 1.37× | 1.41× | 1.37× | 1.31× | 1.37× | 1.42× | 1.31× | 1.33× | 3.62× | 3.74× | 3.46× | 3.44× |
 
 | Benchmark | PyTorch version | eager (ms) | torch.compile (ms) |
 |---|---|---|---|
@@ -264,6 +281,8 @@ Best round, RTX 6000 Ada. "vs baseline" is the controller's paired timing. The t
 | scatter_add | `zeros().index_add_()` | 12.57 | 4.77 |
 
 The methods are within a few percent of each other everywhere. Four of the five end near the DRAM limit: paged attention ~100%, GEMV 93%, scan 87%, scatter-add ~80%.
+
+Without profiling (single agent, no catalog, all 100 rounds correct), DeepSeek stays within 4% of its profiled run on every benchmark. Haiku stays within 4% on three, loses 17% on scan (1.89× vs 2.27×, below `torch.cumsum`) and gains 20% on spmv (2.46×, the only result that beats cuSPARSE, 1.18×). With one run per cell, the spmv gain may be noise; profiling helps little on these kernels.
 
 ## Other benchmarks
 

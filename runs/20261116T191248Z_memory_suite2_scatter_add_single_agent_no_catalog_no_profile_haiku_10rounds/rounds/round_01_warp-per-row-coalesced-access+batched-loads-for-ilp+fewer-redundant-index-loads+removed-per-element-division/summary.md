@@ -1,0 +1,1 @@
+Warp-per-row scatter-add: each warp handles one 128-float grad row with lanes covering consecutive columns (fully coalesced 128B loads), four loads issued before four atomics for ILP, one index load per warp instead of per element. Cuts thread count from 537M to 4M warps and removes per-element division/modulo. Hot-row atomic contention is unchanged.

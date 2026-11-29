@@ -1,0 +1,1 @@
+Same single-pass decoupled look-back scan, but 256 threads per block with 16 elements per thread (4096-element tiles, 16 KB shared memory). This allows about 6 resident blocks per SM instead of 3, so more loads and look-backs overlap and per-block latency is hidden better. Expected: higher effective bandwidth, moving closer to the ~2.3 ms bandwidth bound.

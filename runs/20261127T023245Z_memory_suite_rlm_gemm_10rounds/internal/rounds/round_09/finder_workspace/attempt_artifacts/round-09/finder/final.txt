@@ -1,0 +1,9 @@
+**Base: round 8** (fastest correct, 0.6568 ms). Profile of round 8 says the loss is no longer memory traffic but sync and warp starvation:
+
+- Tensor pipe 67% of elapsed / 75% of active; DRAM only 15%, L2 42% — so 128×256 tiles must stay (128×128 doubles L2 requests, which is what sank round 1 at 70% L2).
+- Occupancy 16.7% (1 block/SM, 8 warps, 210 regs): 84.6% of cycles have **no eligible warp**.
+- Warp-stall sampling: `stall_barrier` **40%** of all not-issued samples, all on the per-k-tile block-wide `__syncthreads` (line 204) — with one block per SM nothing can run while the block is at the barrier. Then `stall_wait` 22%, `stall_math` 19%.
+
+So the experiment is to delete the block-wide barrier: warp-specialize (1 cp.async producer warp + 8 compute warps of 64×64, per-stage named `bar.arrive`/`bar.sync` pairs so consumers never wait on each other, 4-stage pipeline kept, 288 threads at ~210 regs still fits 1 block/SM and 96 KB smem), which also lets warps drift to fill the tensor-pipe gaps. Bank-conflict swizzle stays as is (a producer warp still writes 32 chunks of one row per instruction, already conflict-free), so it isn't re-listed.
+
+answer.json written: `{"base_round": 8, "strategies": ["Producer-consumer conflicts", "Exposed load latency (synchronous loads)"]}`

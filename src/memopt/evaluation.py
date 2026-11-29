@@ -11,7 +11,10 @@ from .artifacts import ArtifactStore, write_json
 
 
 def speedups(measurements: dict) -> dict:
-    """Median baseline time over median candidate time, per case and combined."""
+    """Median baseline time over median candidate time, per case and combined.
+
+    Each case also reports the min and max of both kernels' timed runs.
+    """
     ratios = {}
     for case, record in measurements.items():
         baseline = np.asarray(record["baseline"], dtype=float)
@@ -20,18 +23,20 @@ def speedups(measurements: dict) -> dict:
             raise ValueError("Expected matching timing batches")
         if not np.all(np.isfinite(baseline) & np.isfinite(candidate) & (baseline > 0) & (candidate > 0)):
             raise ValueError("Invalid nonpositive/nonfinite timings")
-        ratios[case] = {"ms": float(np.median(candidate)), "baseline_ms": float(np.median(baseline)),
+        ratios[case] = {"ms": float(np.median(candidate)), "min_ms": float(candidate.min()),
+                        "max_ms": float(candidate.max()), "baseline_ms": float(np.median(baseline)),
+                        "baseline_min_ms": float(baseline.min()), "baseline_max_ms": float(baseline.max()),
                         "speedup_vs_baseline": float(np.median(baseline) / np.median(candidate))}
     if not ratios:
         raise ValueError("No performance cases")
     combined = math.exp(sum(math.log(r["speedup_vs_baseline"]) for r in ratios.values()) / len(ratios))
     first = next(iter(ratios))
-    return {"case": first, "ms": ratios[first]["ms"], "baseline_ms": ratios[first]["baseline_ms"],
-            "speedup_vs_baseline": combined, "cases": ratios}
+    summary = {key: value for key, value in ratios[first].items() if key != "speedup_vs_baseline"}
+    return {"case": first, **summary, "speedup_vs_baseline": combined, "cases": ratios}
 
 
 def measure(harness, baseline: str, candidate: str, spec: dict, config: dict, path: Path) -> dict:
-    """Time the candidate and the baseline in alternating batches; save raw samples."""
+    """Time the baseline, then the candidate (alternating with more batches); save raw samples."""
     timings = config["timing"]
     measurements = {}
     for case in spec["performance_cases"]:

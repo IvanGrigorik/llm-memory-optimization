@@ -1,0 +1,1 @@
+Same design as the previous attempt (BN=64 tiles for m>=2, 16-warp blocks, k-split partials overlaid on the dead x staging area, four-deep weight prefetch at m=1) with the shared-memory request fixed to max(x tile, partials buffer): for small k the x tile is smaller than the partials buffer, which previously wrote past the end of dynamic shared memory.

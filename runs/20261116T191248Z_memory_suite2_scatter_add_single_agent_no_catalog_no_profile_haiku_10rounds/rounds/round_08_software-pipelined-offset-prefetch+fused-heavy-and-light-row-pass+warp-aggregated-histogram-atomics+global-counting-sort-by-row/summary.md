@@ -1,0 +1,1 @@
+Light-row warps software-pipeline their offset loads: each iteration prefetches the next row's start and end before summing the current row, so the dependent cur-to-perm-to-grad chain overlaps across rows. Otherwise the same pipeline as the fastest round: warp-aggregated histogram, counting sort, pre-zeroed heavy rows, fused heavy and light pass.

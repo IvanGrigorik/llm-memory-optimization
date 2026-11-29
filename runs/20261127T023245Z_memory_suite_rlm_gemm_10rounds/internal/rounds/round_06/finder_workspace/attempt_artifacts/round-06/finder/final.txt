@@ -1,0 +1,12 @@
+**Decision: build on round 4** (0.6615 ms, fastest correct — 128×256×32, 4-stage cp.async, XOR-swizzled, 64×64 warp tiles, 8 warps/SM).
+
+What the profile says:
+- Tensor pipe is the ceiling: `sm__pipe_tensor_cycles_active` = 73.3 % of active cycles (65.7 % of elapsed), DRAM 15 %, L2 96 % hit → memory is not the problem; ~740 of 2790 cycles per k-tile are non-tensor.
+- Stall mix: math_pipe 4.63 (healthy, tensor pipe full), **barrier 2.74**, **wait 2.36**, mio 0.77, long_scoreboard 0.54 → ~740 idle cycles/tile come from the block-wide sync plus the copy-issue burst.
+- Source counters: the copy path is instruction-heavy — ~7 integer instructions per `cp.async` (line 116 alone carries 14.8 M instructions vs 5.2 M for all 128 mma), all of it issued as one `asm volatile` burst right after `__syncthreads`, so the tensor pipe drains while 8 warps compute addresses and issue 6 chunks.
+- Occupancy is pinned at 1 block/SM by 98 KB shared + 210 regs, so the only way up is to shrink the per-tile bubbles (round 5's 512-thread/64×32 retile already showed smaller warp tiles lose).
+- Bank conflicts are negligible (24 K); the 4.19 M "excessive" wavefronts are on the `cp.async` shared stores and would cost ldmatrix conflicts to remove — not worth it. Wave quantization (512 blocks / 142 SMs = 3.61 waves) is ~10 % but only fixable with split-K traffic, which is more expensive than it saves.
+
+So the experiment: keep the geometry and pipeline depth, hoist the per-thread copy addresses into pointers with a constant 64 B k-stride, and interleave the next tile's `cp.async` issues between the current tile's k16 mma steps (commit at tile end, `wait_group(STAGES-2)` unchanged), so the load burst no longer stalls the tensor pipe.
+
+answer.json written: `{"base_round": 4, "strategies": ["Producer-consumer conflicts", "Exposed load latency (synchronous loads)"]}`

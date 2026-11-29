@@ -1,0 +1,52 @@
+<!doctype html><html><head><meta charset='utf-8'><style>
+@font-face { font-family: Inter; src: local('Inter'); }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; }
+body { background: #fcfcfb; color: #0b0b0b; font-family: Inter, 'Noto Sans', sans-serif; padding: 72px 96px 0 96px;
+        position: relative; }
+h1 { font-size: 54px; font-weight: 700; letter-spacing: -0.5px; }
+.sub { font-size: 26px; color: #52514e; margin-top: 10px; }
+.foot { position: absolute; left: 96px; right: 96px; bottom: 34px; display: flex; justify-content: space-between;
+         font-size: 18px; color: #8a8984; border-top: 1px solid #e4e3de; padding-top: 14px; }
+.mono { font-family: 'DejaVu Sans Mono', monospace; }
+.card { background: #fff; border: 1px solid #e4e3de; border-radius: 14px; padding: 26px 28px; }
+.pill { display: inline-block; font-size: 17px; font-weight: 600; padding: 4px 12px; border-radius: 999px; }
+table { border-collapse: collapse; }
+th { text-align: left; font-weight: 600; color: #52514e; }
+td, th { padding: 10px 14px; border-bottom: 1px solid #e4e3de; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+pre { font-family: 'DejaVu Sans Mono', monospace; white-space: pre; }
+</style></head><body><h1>Example: optimizing the W4A16 GEMV</h1><div class="sub">m=4, n=57344, k=16384 · 448 MiB of int4 weights · RTX 6000 Ada (960 GB/s)</div><div style="display:grid;grid-template-columns:1fr 1fr;gap:36px;margin-top:28px">
+  <div>
+    <div style="font-size:22px;font-weight:700;margin-bottom:10px"><span class="pill" style="background:#f3f2ee;color:#52514e">Round 0</span> baseline (naive)</div>
+    <div class="card" style="background:#1d1d1b;border:none;padding:20px"><pre style="font-size:17px;line-height:1.5;color:#e8e6df">// one thread per output y[row][col]
+const int col = blockIdx.x * blockDim.x + threadIdx.x;
+const unsigned* w = qweight + col * (k / 8);  // stride k/2 B
+for (int word = 0; word &lt; k / 8; ++word) {
+  unsigned packed = w[word];        // 4-B uncoalesced load
+  float scale = half2float(s[word * 8 / 128]);
+  for (int j = 0; j &lt; 8; ++j)
+    sum += x[row][word*8 + j] *
+           (((packed &gt;&gt; 4*j) &amp; 15) - 8) * scale;
+}</pre></div>
+    <div style="font-size:22px;font-weight:700;margin:22px 0 10px"><span class="pill" style="background:#e8f0fb;color:#2a78d6">Round 1</span> Fixer's kernel (excerpt): 17.7×</div>
+    <div class="card" style="background:#1d1d1b;border:none;padding:20px"><pre style="font-size:17px;line-height:1.5;color:#e8e6df">// warp = 4 columns; lane owns one 32-weight chunk per k-tile
+uint4 wv = wrow[c][(k0 &gt;&gt; 5) + lane];  // 16-B coalesced load
+// x tile (4 rows × 1024 k) staged once in XOR-swizzled smem,
+// reused by 8 warps × 4 columns
+xs[r][u ^ ((u &gt;&gt; 2) &amp; 7)] = xv[i];
+// exact nibble → float with a magic-number trick
+float wq = __uint_as_float(0x4B000000u | nib) - 8388616.0f;
+part[c][r] = fmaf(xf[i], wq, part[c][r]);
+acc[c][r] = fmaf(scale, part[c][r], acc[c][r]); // scale once/chunk
+v += __shfl_xor_sync(0xffffffff, v, off);       // warp reduce</pre></div>
+  </div>
+  <div>
+    <div style="font-size:21px;color:#52514e;line-height:1.45"><b style="color:#0b0b0b">Finder's pick for round 1:</b>
+      uncoalesced access + unvectorized loads + missing reuse. <b style="color:#0b0b0b">Haiku 5.5, two-agent method.</b></div>
+    <table style="width:100%;font-size:21px;margin-top:16px"><tr><th>Profile</th><th class="num">Round 0</th><th class="num">Round 1</th></tr><tr><td>Kernel time (ncu)</td><td class='num'>9.49 ms</td><td class='num'><b>0.58 ms</b></td></tr><tr><td>DRAM throughput</td><td class='num'>20%</td><td class='num'><b>93%</b></td></tr><tr><td>Useful bytes / sector</td><td class='num'>9%</td><td class='num'><b>98%</b></td></tr><tr><td>DRAM bytes read</td><td class='num'>1617 MiB</td><td class='num'><b>462 MiB</b></td></tr></table>
+    <div style="font-size:21px;font-weight:700;margin:24px 0 4px">Speedup by round (best: round 9, 18.91×)</div>
+    <svg width="760" height="300" xmlns="http://www.w3.org/2000/svg" font-family="Inter"><line x1="80" x2="740" y1="230.0" y2="230.0" stroke="#e4e3de" stroke-width="1"/><text x="68" y="236.0" font-size="18" fill="#8a8984" text-anchor="end">0</text><line x1="80" x2="740" y1="190.0" y2="190.0" stroke="#e4e3de" stroke-width="1"/><text x="68" y="196.0" font-size="18" fill="#8a8984" text-anchor="end">4</text><line x1="80" x2="740" y1="150.0" y2="150.0" stroke="#e4e3de" stroke-width="1"/><text x="68" y="156.0" font-size="18" fill="#8a8984" text-anchor="end">8</text><line x1="80" x2="740" y1="110.0" y2="110.0" stroke="#e4e3de" stroke-width="1"/><text x="68" y="116.0" font-size="18" fill="#8a8984" text-anchor="end">12</text><line x1="80" x2="740" y1="70.0" y2="70.0" stroke="#e4e3de" stroke-width="1"/><text x="68" y="76.0" font-size="18" fill="#8a8984" text-anchor="end">16</text><line x1="80" x2="740" y1="30.0" y2="30.0" stroke="#e4e3de" stroke-width="1"/><text x="68" y="36.0" font-size="18" fill="#8a8984" text-anchor="end">20</text><text transform="translate(18,130.0) rotate(-90)" font-size="18" fill="#52514e" text-anchor="middle">× vs round 0</text><path d="M85.6,230.0 V224.0 Q85.6,220.0 89.6,220.0 H128.4 Q132.4,220.0 132.4,224.0 V230.0 Z" fill="#2a78d6"/><text x="109.0" y="212.0" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">1.0</text><text x="110.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">0</text><path d="M145.6,230.0 V57.3 Q145.6,53.3 149.6,53.3 H188.4 Q192.4,53.3 192.4,57.3 V230.0 Z" fill="#2a78d6"/><text x="169.0" y="45.3" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">17.7</text><text x="170.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">1</text><path d="M205.6,230.0 V65.6 Q205.6,61.6 209.6,61.6 H248.4 Q252.4,61.6 252.4,65.6 V230.0 Z" fill="#2a78d6"/><text x="229.0" y="53.6" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">16.8</text><text x="230.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">2</text><path d="M265.6,230.0 V57.3 Q265.6,53.3 269.6,53.3 H308.4 Q312.4,53.3 312.4,57.3 V230.0 Z" fill="#2a78d6"/><text x="289.0" y="45.3" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">17.7</text><text x="290.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">3</text><path d="M325.6,230.0 V55.9 Q325.6,51.9 329.6,51.9 H368.4 Q372.4,51.9 372.4,55.9 V230.0 Z" fill="#2a78d6"/><text x="349.0" y="43.9" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">17.8</text><text x="350.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">4</text><path d="M385.6,230.0 V49.6 Q385.6,45.6 389.6,45.6 H428.4 Q432.4,45.6 432.4,49.6 V230.0 Z" fill="#2a78d6"/><text x="409.0" y="37.6" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">18.4</text><text x="410.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">5</text><path d="M445.6,230.0 V60.2 Q445.6,56.2 449.6,56.2 H488.4 Q492.4,56.2 492.4,60.2 V230.0 Z" fill="#2a78d6"/><text x="469.0" y="48.2" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">17.4</text><text x="470.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">6</text><path d="M505.6,230.0 V48.0 Q505.6,44.0 509.6,44.0 H548.4 Q552.4,44.0 552.4,48.0 V230.0 Z" fill="#2a78d6"/><text x="529.0" y="36.0" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">18.6</text><text x="530.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">7</text><path d="M565.6,230.0 V46.9 Q565.6,42.9 569.6,42.9 H608.4 Q612.4,42.9 612.4,46.9 V230.0 Z" fill="#2a78d6"/><text x="589.0" y="34.9" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">18.7</text><text x="590.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">8</text><path d="M625.6,230.0 V44.9 Q625.6,40.9 629.6,40.9 H668.4 Q672.4,40.9 672.4,44.9 V230.0 Z" fill="#2a78d6"/><text x="649.0" y="32.9" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">18.9</text><text x="650.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">9</text><path d="M685.6,230.0 V46.4 Q685.6,42.4 689.6,42.4 H728.4 Q732.4,42.4 732.4,46.4 V230.0 Z" fill="#2a78d6"/><text x="709.0" y="34.4" font-size="16" font-weight="600" fill="#0b0b0b" text-anchor="middle">18.8</text><text x="710.0" y="264.0" font-size="20" fill="#0b0b0b" text-anchor="middle" class="mono">10</text><line x1="80" x2="740" y1="230.0" y2="230.0" stroke="#52514e" stroke-width="1.5"/></svg>
+    <div style="font-size:18px;color:#52514e">Rounds 2–10 add cp.async pipelining and deeper prefetch: +7% on top of round 1.</div>
+  </div>
+</div><div class="foot"><span>memopt · LLM agents for memory-aware CUDA kernel optimization</span><span>9</span></div></body></html>

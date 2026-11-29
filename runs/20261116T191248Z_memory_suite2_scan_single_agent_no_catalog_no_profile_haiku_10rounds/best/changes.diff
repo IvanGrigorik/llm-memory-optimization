@@ -1,0 +1,236 @@
+--- a/kernel.cuh
++++ b/kernel.cuh
+@@ -1,73 +1,174 @@
+-// Baseline device-wide inclusive scan. Only this file is editable.
++// Single-pass decoupled look-back inclusive scan (uint32, wrapping).
++// Probe: same kernel as the best round, but dynamic shared memory limits residency to 2 blocks/SM,
++// to measure whether the kernel is bandwidth-bound or latency-bound.
+ #pragma once
+ #include <cuda_runtime.h>
+ 
+-constexpr int SCAN_THREADS = 512;
+-constexpr int SCAN_TILE = 2 * SCAN_THREADS;  // elements per block
++constexpr int SCAN_THREADS = 256;
++constexpr int SCAN_VPT = 4;                              // uint4 vectors per thread
++constexpr int SCAN_ITEMS = SCAN_VPT * 4;                 // 16 elements per thread
++constexpr int SCAN_TILE = SCAN_THREADS * SCAN_ITEMS;     // 4096 elements per tile
++constexpr int SCAN_TILE_V = SCAN_THREADS * SCAN_VPT;     // uint4 per tile
++constexpr int SCAN_WARPS = SCAN_THREADS / 32;
++constexpr int LB_W = 8;                                  // look-back loads per lane per round
++constexpr size_t PROBE_DYN_SMEM = 30 * 1024;             // limits to 2 blocks per SM
+ 
+-// Textbook work-efficient (Blelloch) scan of one 1024-element tile in shared memory: up-sweep, clear the root,
+-// down-sweep, then add the element back for an inclusive result. The strided tree indices cause shared-memory bank
+-// conflicts. block_sums (if not null) receives each tile's total.
+-__global__ void scan_kernel(const unsigned int* __restrict__ in, unsigned int* __restrict__ out,
+-                            unsigned int* __restrict__ block_sums, long long n) {
+-    __shared__ unsigned int temp[SCAN_TILE];
+-    const int t = threadIdx.x;
+-    const long long base = static_cast<long long>(blockIdx.x) * SCAN_TILE;
+-    const long long i0 = base + 2 * t, i1 = i0 + 1;
+-    const unsigned int a = i0 < n ? in[i0] : 0u, b = i1 < n ? in[i1] : 0u;
+-    temp[2 * t] = a;
+-    temp[2 * t + 1] = b;
+-    int offset = 1;
+-    for (int d = SCAN_TILE / 2; d > 0; d >>= 1) {
+-        __syncthreads();
+-        if (t < d) temp[offset * (2 * t + 2) - 1] += temp[offset * (2 * t + 1) - 1];
+-        offset <<= 1;
+-    }
+-    if (t == 0) {
+-        if (block_sums) block_sums[blockIdx.x] = temp[SCAN_TILE - 1];
+-        temp[SCAN_TILE - 1] = 0u;
+-    }
+-    for (int d = 1; d < SCAN_TILE; d <<= 1) {
+-        offset >>= 1;
+-        __syncthreads();
+-        if (t < d) {
+-            const int ai = offset * (2 * t + 1) - 1, bi = offset * (2 * t + 2) - 1;
+-            const unsigned int x = temp[ai];
+-            temp[ai] = temp[bi];
+-            temp[bi] += x;
++__device__ __forceinline__ unsigned long long status_load(const unsigned long long* p) {
++    unsigned long long v;
++    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
++    return v;
++}
++__device__ __forceinline__ void status_store(unsigned long long* p, unsigned long long v) {
++    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
++}
++__device__ __forceinline__ unsigned int warp_sum(unsigned int v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++
++__global__ void __launch_bounds__(SCAN_THREADS)
++scan_kernel(const unsigned int* __restrict__ in, unsigned int* __restrict__ out,
++            unsigned long long* __restrict__ status, unsigned int* __restrict__ counter, long long n) {
++    __shared__ uint4 s4[SCAN_TILE_V];
++    __shared__ unsigned int warp_sums[SCAN_WARPS];
++    __shared__ unsigned int s_tile, s_excl;
++    unsigned int* s = reinterpret_cast<unsigned int*>(s4);
++
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const unsigned int full = 0xffffffffu;
++
++    if (t == 0) s_tile = atomicAdd(counter, 1u);
++    __syncthreads();
++    const unsigned int tile = s_tile;
++    const long long base = static_cast<long long>(tile) * SCAN_TILE;
++
++    if (base + SCAN_TILE <= n) {
++        const uint4* in4 = reinterpret_cast<const uint4*>(in + base);
++#pragma unroll
++        for (int k = 0; k < SCAN_VPT; ++k) s4[k * SCAN_THREADS + t] = __ldcs(in4 + k * SCAN_THREADS + t);
++    } else {
++        for (int j = t; j < SCAN_TILE; j += SCAN_THREADS) {
++            const long long idx = base + j;
++            s[j] = idx < n ? in[idx] : 0u;
+         }
+     }
+     __syncthreads();
+-    if (i0 < n) out[i0] = temp[2 * t] + a;
+-    if (i1 < n) out[i1] = temp[2 * t + 1] + b;
+-}
+ 
+-// Adds the inclusive total of all earlier tiles to every element of tile blockIdx.x.
+-__global__ void add_tile_offsets(unsigned int* __restrict__ out, const unsigned int* __restrict__ scanned_sums,
+-                                 long long n) {
+-    if (blockIdx.x == 0) return;
+-    const unsigned int offset = scanned_sums[blockIdx.x - 1];
+-    const long long base = static_cast<long long>(blockIdx.x) * SCAN_TILE;
+-    for (int j = threadIdx.x; j < SCAN_TILE; j += blockDim.x)
+-        if (base + j < n) out[base + j] += offset;
+-}
++    unsigned int r[SCAN_ITEMS];
++#pragma unroll
++    for (int q = 0; q < SCAN_VPT; ++q) {
++        const uint4 x = s4[t * SCAN_VPT + q];
++        r[4 * q + 0] = x.x; r[4 * q + 1] = x.y; r[4 * q + 2] = x.z; r[4 * q + 3] = x.w;
++    }
++#pragma unroll
++    for (int j = 1; j < SCAN_ITEMS; ++j) r[j] += r[j - 1];
++    const unsigned int sum = r[SCAN_ITEMS - 1];
+ 
+-// Scan tiles, recursively scan the tile totals, add them back: three passes over the data.
+-inline void scan_recursive(const unsigned int* in, unsigned int* out, long long n, cudaStream_t stream) {
+-    const long long tiles = (n + SCAN_TILE - 1) / SCAN_TILE;
+-    if (tiles == 1) {
+-        scan_kernel<<<1, SCAN_THREADS, 0, stream>>>(in, out, nullptr, n);
+-        return;
++    unsigned int x = sum;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        const unsigned int y = __shfl_up_sync(full, x, o);
++        if (lane >= o) x += y;
+     }
+-    unsigned int* sums = nullptr;
+-    cudaMallocAsync(&sums, 2 * tiles * sizeof(unsigned int), stream);
+-    unsigned int* scanned = sums + tiles;
+-    scan_kernel<<<static_cast<unsigned>(tiles), SCAN_THREADS, 0, stream>>>(in, out, sums, n);
+-    scan_recursive(sums, scanned, tiles, stream);
+-    add_tile_offsets<<<static_cast<unsigned>(tiles), SCAN_THREADS, 0, stream>>>(out, scanned, n);
+-    cudaFreeAsync(sums, stream);
++    if (lane == 31) warp_sums[warp] = x;
++    __syncthreads();  // A
++
++    if (warp == 0) {
++        unsigned int w = (lane < SCAN_WARPS) ? warp_sums[lane] : 0u;
++#pragma unroll
++        for (int o = 1; o < 32; o <<= 1) {
++            const unsigned int y = __shfl_up_sync(full, w, o);
++            if (lane >= o) w += y;
++        }
++        if (lane < SCAN_WARPS) warp_sums[lane] = w;
++        const unsigned int total = __shfl_sync(full, w, SCAN_WARPS - 1);
++        if (lane == 0) {
++            const unsigned long long packed = (static_cast<unsigned long long>(tile == 0 ? 2u : 1u) << 32) | total;
++            status_store(&status[tile], packed);
++        }
++    }
++    __syncthreads();  // B
++
++    const unsigned int warp_off = warp ? warp_sums[warp - 1] : 0u;
++    const unsigned int excl_t = (x - sum) + warp_off;
++
++    if (warp == 0) {
++        unsigned int excl = 0u;
++        if (tile != 0) {
++            const unsigned int total = warp_sums[SCAN_WARPS - 1];
++            long long hi = static_cast<long long>(tile) - 1;
++            bool found = false;
++            while (!found) {
++                unsigned long long st[LB_W];
++#pragma unroll
++                for (int w = 0; w < LB_W; ++w) {
++                    const long long idx = hi - (w * 32 + lane);
++                    st[w] = idx >= 0 ? status_load(&status[idx]) : (2ull << 32);
++                }
++#pragma unroll
++                for (int w = 0; w < LB_W; ++w) {
++                    const long long idx = hi - (w * 32 + lane);
++                    if (idx >= 0) {
++                        while ((st[w] >> 32) == 0ull) st[w] = status_load(&status[idx]);
++                    }
++                }
++#pragma unroll
++                for (int w = 0; w < LB_W; ++w) {
++                    const unsigned int val = static_cast<unsigned int>(st[w]);
++                    const bool isP = (st[w] >> 32) == 2ull;
++                    const unsigned int pm = __ballot_sync(full, isP);
++                    if (!found) {
++                        if (pm) {
++                            const int k = __ffs(pm) - 1;
++                            const unsigned int c = (lane <= k) ? val : 0u;
++                            excl += warp_sum(c);
++                            found = true;
++                        } else {
++                            excl += warp_sum(val);
++                        }
++                    }
++                }
++                hi -= 32 * LB_W;
++            }
++            if (lane == 0) {
++                const unsigned long long packed = (2ull << 32) | (excl + total);
++                status_store(&status[tile], packed);
++            }
++        }
++        if (lane == 0) s_excl = excl;
++    }
++    __syncthreads();  // C
++
++    const unsigned int prefix = s_excl + excl_t;
++#pragma unroll
++    for (int j = 0; j < SCAN_ITEMS; ++j) r[j] += prefix;
++#pragma unroll
++    for (int q = 0; q < SCAN_VPT; ++q)
++        s4[t * SCAN_VPT + q] = make_uint4(r[4 * q + 0], r[4 * q + 1], r[4 * q + 2], r[4 * q + 3]);
++    __syncthreads();  // D
++
++    if (base + SCAN_TILE <= n) {
++        uint4* out4 = reinterpret_cast<uint4*>(out + base);
++#pragma unroll
++        for (int k = 0; k < SCAN_VPT; ++k) __stcs(out4 + k * SCAN_THREADS + t, s4[k * SCAN_THREADS + t]);
++    } else {
++        for (int j = t; j < SCAN_TILE; j += SCAN_THREADS) {
++            const long long idx = base + j;
++            if (idx < n) out[idx] = s[j];
++        }
++    }
+ }
+ 
+ inline void launch_scan(const unsigned int* in, unsigned int* out, long long n, cudaStream_t stream) {
+-    if (n > 0) scan_recursive(in, out, n, stream);
++    if (n <= 0) return;
++    const long long tiles = (n + SCAN_TILE - 1) / SCAN_TILE;
++    const size_t bytes = 8 + static_cast<size_t>(tiles) * sizeof(unsigned long long);
++    void* buf = nullptr;
++    cudaMallocAsync(&buf, bytes, stream);
++    cudaMemsetAsync(buf, 0, bytes, stream);
++    unsigned int* counter = static_cast<unsigned int*>(buf);
++    unsigned long long* status = reinterpret_cast<unsigned long long*>(static_cast<char*>(buf) + 8);
++    scan_kernel<<<static_cast<unsigned>(tiles), SCAN_THREADS, PROBE_DYN_SMEM, stream>>>(in, out, status, counter, n);
++    cudaFreeAsync(buf, stream);
+ }

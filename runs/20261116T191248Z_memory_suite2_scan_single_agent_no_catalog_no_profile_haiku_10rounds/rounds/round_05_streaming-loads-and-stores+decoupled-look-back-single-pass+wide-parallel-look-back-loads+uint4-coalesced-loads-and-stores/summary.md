@@ -1,0 +1,1 @@
+Round-3 decoupled look-back scan (256 threads, 4096-element tiles, 8-wide look-back) with streaming cache hints: input loads use __ldcs and output stores use __stcs, so the one-pass 1 GiB input and output stream through L2 without evicting the status words. Expected: modest gain if L2 pollution or write-allocate traffic is costing bandwidth.

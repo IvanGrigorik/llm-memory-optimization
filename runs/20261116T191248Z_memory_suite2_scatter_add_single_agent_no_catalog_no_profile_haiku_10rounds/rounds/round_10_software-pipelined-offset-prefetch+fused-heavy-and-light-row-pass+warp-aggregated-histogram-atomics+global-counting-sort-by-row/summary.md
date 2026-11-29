@@ -1,0 +1,1 @@
+Round 9 kernel with one parameter changed: 1536 heavy-item blocks instead of 1024, to see whether more heavy-item parallelism helps. Everything else is unchanged: warp-aggregated histogram, three-step scan, scatter, pre-zeroed heavy rows, and a fused heavy and light pass with software-pipelined offset loads.

@@ -1,0 +1,232 @@
+layout_version: 3
+benchmark:
+  id: memory_w4a16_gemm
+  source_dir: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/w4a16_gemm
+  editable_paths:
+  - kernel.cuh
+  build:
+  - nvcc
+  - -O3
+  - -lineinfo
+  - -std=c++17
+  - -arch={cuda_arch}
+  - -Xcompiler
+  - -fopenmp
+  - '{source_dir}/driver.cu'
+  - -o
+  - '{binary}'
+  run:
+  - '{binary}'
+  - --mode
+  - '{mode}'
+  - --size
+  - '{size}'
+  - --seed
+  - '{seed}'
+  - --warmups
+  - '{warmups}'
+  - --samples
+  - '{samples}'
+  correctness_cases:
+  - id: m1_n11008_k4096_seed7
+    size: 11001
+    seed: 7
+  - id: m16_n11008_k4096_seed7
+    size: 11016
+    seed: 7
+  - id: m64_n11008_k4096_seed7
+    size: 11064
+    seed: 7
+  - id: tiny_m1_n256_k128_seed5
+    size: 1
+    seed: 5
+  - id: m3_n512_k256_seed11
+    size: 3
+    seed: 11
+  - id: m16_n768_k1024_seed13
+    size: 16
+    seed: 13
+  - id: m64_n2048_k4096_seed17
+    size: 64
+    seed: 17
+  - id: m33_n1024_k512_seed19
+    size: 33
+    seed: 19
+  performance_cases:
+  - id: m1_n11008_k4096
+    size: 11001
+    seed: 23
+  - id: m16_n11008_k4096
+    size: 11016
+    seed: 23
+  - id: m64_n11008_k4096
+    size: 11064
+    seed: 23
+  kernel_name: w4a16_gemm_kernel
+  atol: 33.0
+  rtol: 0.0
+  description: 'GEMM with 4-bit weights: y[m][11008] = x[m][4096] (FP16) times int4
+    weights with one FP16 scale per 128 weights (22 MiB packed weights), FP16 output,
+    timed at m = 1, 16 and 64.'
+  provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written
+    for the memopt memory suite.
+  contract:
+    interface: Two functions. prepare_w4a16_weights(const unsigned int* qweight, const
+      __half* scales, unsigned int* packed_w, __half* packed_s, int n, int k, cudaStream_t
+      stream) runs once per process before any launch and is not timed. launch_w4a16_gemm(const
+      __half* x, const unsigned int* packed_w, const __half* packed_s, __half* y,
+      int m, int n, int k, cudaStream_t stream) is timed and receives only the prepared
+      buffers.
+    semantics: y[r][c] = sum over kk < k of x[r][kk] * W[c][kk], with W[c][kk] = (((qweight[c
+      * (k/8) + kk/8] >> (4 * (kk % 8))) & 15) - 8) * scales[c * (k/128) + kk/128].
+      x is [m][k] row-major, qweight is [n][k/8] uint32 (8 nibbles per word, low nibble
+      first), scales is [n][k/128], y is [m][n] row-major. packed_w has the same size
+      as qweight (n * k / 8 uint32) and packed_s the same size as scales (n * k /
+      128 halves); prepare_w4a16_weights may store the weights and scales in them
+      in any layout and order. The baseline simply copies them.
+    dtype: x, scales and y are FP16; qweight packs unsigned 4-bit values. x may hold
+      any finite FP16 values of any magnitude. An output passes if it equals the exact
+      sum rounded once to FP16, or if its error is at most sum_k |x * w| / 1024.
+    supported_sizes: 'Group size 128 is fixed; k is a multiple of 128 (up to 4096),
+      n is a multiple of 256, m is 1 to 64. Timed: (m, n, k) = (1, 11008, 4096), (16,
+      11008, 4096) and (64, 11008, 4096); the speedup is the geometric mean over the
+      three. Correctness also covers (1, 256, 128), (3, 512, 256), (16, 768, 1024),
+      (64, 2048, 4096) and (33, 1024, 512). size selects the workload from the driver''s
+      fixed table; m, n and k are passed at run time.'
+    observable_outputs: Every output is checked against a CPU sum, y is NaN-filled
+      first, and inputs must be unchanged. A 2048-value sample is also compared with
+      the baseline kernel.
+    timing: CUDA events on the supplied stream around each launch, two warmups then
+      timed launches, median. Before every launch the driver overwrites a buffer twice
+      the L2 size, outside the timed interval, so each launch starts with a cold L2.
+      prepare_w4a16_weights, allocation and input generation are excluded.
+    cache_policy: The 22 MiB of packed weights would fit in the 96 MiB L2, but the
+      L2 is cleared before every launch, so weights always come from DRAM.
+    build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data,
+      calls prepare_w4a16_weights once and launch_w4a16_gemm on a non-default stream,
+      and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo
+      -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the
+      driver''s CPU reference), with no -rdc or extra library. kernel.cuh must define
+      prepare_w4a16_weights, launch_w4a16_gemm and w4a16_gemm_kernel and include its
+      own headers.'
+    restrictions: Only kernel.cuh may change. Preserve both interfaces and the literal
+      w4a16_gemm_kernel name of the main kernel. prepare_w4a16_weights may use host
+      code, device kernels and temporary memory, but its result must depend only on
+      qweight, scales, n and k, and it must leave qweight and scales unchanged. launch_w4a16_gemm
+      may launch several kernels and keep a small scratch buffer allocated once, but
+      nothing computed from x may carry over between calls, and all work stays on
+      the supplied stream. Do not call cuBLAS, CUTLASS, CUB, Thrust or any other library
+      implementation. Do not edit the driver, shapes, distributions, timing or checks,
+      and do not special-case particular input values or distributions.
+  manifest_path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_w4a16_gemm.yaml
+config:
+  model:
+    model_id: deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017
+    api_key_env: DEEPINFRA_API_KEY
+    stream: true
+    timeout: 120
+    max_tokens: 196608
+    reasoning_effort: high
+    retries:
+      enabled: true
+      max_attempts: 3
+      initial_delay_seconds: 1
+      delay_step_seconds: 2
+      max_delay_seconds: 30
+    input_cost_per_million: 0.098
+    output_cost_per_million: 0.294
+  cuda_arch: sm_89
+  sanitizer: required
+  mode: profiler_guided
+  strategy_guidance:
+    source: memory_optimization_strategy.json
+    show_catalog: true
+  method: single_agent
+  agent_steps:
+    finder: 50
+    fixer: 50
+    single_agent: 400
+  rlm:
+    enabled: true
+    kernel_python: .rlm-kernel/bin/python
+    context_window: 524288
+  limits:
+    max_rounds: 20
+    max_repairs: 3
+    max_llm_calls: 100000
+    max_gpu_invocations: 5000
+    max_wall_minutes: null
+    max_cost_usd: 20
+  timeouts:
+    build: 120
+    check: 600
+    timing: 180
+    profile: 600
+  timing:
+    warmups: 2
+    batches: 1
+    samples_per_batch: 20
+  profiling:
+    collect_systems: false
+hardware:
+  tools:
+    nvcc:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.venv/lib/python3.12/site-packages/nvidia/cu13/bin/nvcc
+      version: 'nvcc: NVIDIA (R) Cuda compiler driver
+
+        Copyright (c) 2005-2026 NVIDIA Corporation
+
+        Built on Fri_May_08_10:53:34_AM_PDT_2026
+
+        Cuda compilation tools, release 13.2, V13.2.86
+
+        Build cuda_13.2.r13.2/compiler.37953736_0'
+      returncode: 0
+    ncu:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/nsight-compute/nsight-compute-2026.1.1/ncu
+      version: 'NVIDIA (R) Nsight Compute Command Line Profiler
+
+        Copyright (c) 2018-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 37634170) (public-release)'
+      returncode: 0
+    nsys:
+      available: false
+      path: null
+    compute-sanitizer:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/sanitizer/bin/compute-sanitizer
+      version: 'NVIDIA (R) Compute Sanitizer
+
+        Copyright (c) 2020-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 38000597) (public-release)'
+      returncode: 0
+    nvidia-smi:
+      available: true
+      path: /usr/bin/nvidia-smi
+      version: 'NVIDIA-SMI version  : 595.99.02
+
+        NVML version        : 595.99
+
+        DRIVER version      : 595.99.02
+
+        CUDA Version        : 13.2'
+      returncode: 0
+  gpus:
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-7f2ae897-96ff-9468-693b-5edb72824d0f
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-d1387f31-7f66-4d45-b18f-d75d94401739
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  errors: []
+strategy_guidance:
+  prompt_set: memopt_prompts
+  source: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json
+  catalog_sha256: c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c
+  prompts_sha256: c395900170b0661778bca29e02853911dba48d9824e1dd2657a6e99edf4ec0ea

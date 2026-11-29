@@ -1,0 +1,1 @@
+Single-pass decoupled look-back scan with 512 threads and 8 elements per thread (4096-element tiles, 2 streaming uint4 loads per thread), warp-shuffle block scan, 8-wide look-back (256 predecessors per round), streaming stores and guarded tails. Residency is capped at 2 blocks per SM by launch bounds. Expected to land near the bandwidth plateau, about 3.1 ms.

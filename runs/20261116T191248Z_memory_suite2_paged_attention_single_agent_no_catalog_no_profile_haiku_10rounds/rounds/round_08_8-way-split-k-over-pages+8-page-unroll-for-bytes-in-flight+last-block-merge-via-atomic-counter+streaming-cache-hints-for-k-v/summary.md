@@ -1,0 +1,1 @@
+Round 8: round-6 split-K design (8 splits, interleaved pages, last-block merge) with the page unroll raised from 4 to 8, so each warp keeps more K/V loads in flight. Launch bounds keep 2 blocks per SM. Expected: a small gain if memory latency still limits throughput at the split granularity; otherwise close to round 6.

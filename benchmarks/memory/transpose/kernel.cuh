@@ -3,8 +3,6 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 
-// One thread per element. A warp reads 32 consecutive floats of one input row
-// (coalesced) and writes them to 32 different output rows (strided by rows*4 bytes).
 __global__ void transpose_kernel(const float* __restrict__ input, float* __restrict__ output,
                                  int rows, int cols) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;

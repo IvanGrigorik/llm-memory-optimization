@@ -107,6 +107,7 @@ class RunLibrary:
                 "reasoning_effort": model.get("reasoning_effort", probe.get("reasoning_effort")),
                 "mode": config.get("mode", "model_only"),
                 "method": config.get("method", "two_agent") if current else None,
+                "rlm": bool((config.get("rlm") or {}).get("enabled")) if current else False,
                 "rounds": max(len(rounds) - 1, 0) if current else len([p for p in (root / "rounds").glob("*") if p.is_dir()]),
                 "completed_rounds": state.get("round", state.get("iteration", 0)),
                 "target_rounds": config.get("limits", {}).get("max_rounds"),

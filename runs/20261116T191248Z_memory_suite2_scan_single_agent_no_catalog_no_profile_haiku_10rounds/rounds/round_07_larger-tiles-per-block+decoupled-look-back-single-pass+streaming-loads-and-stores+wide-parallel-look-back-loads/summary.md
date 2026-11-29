@@ -1,0 +1,1 @@
+Decoupled look-back scan with 8192-element tiles: 256 threads, 8 streaming uint4 loads per thread (32 elements per thread), 32 KB shared staging, 8-wide look-back, streaming stores. Tests whether larger contiguous chunks per block improve DRAM efficiency for the mixed read/write stream, since the 2-blocks-per-SM probe showed concurrency is not the limit.

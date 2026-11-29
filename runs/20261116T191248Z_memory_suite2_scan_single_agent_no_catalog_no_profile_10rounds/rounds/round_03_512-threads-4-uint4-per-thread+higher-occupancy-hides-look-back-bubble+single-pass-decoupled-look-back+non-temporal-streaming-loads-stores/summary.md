@@ -1,0 +1,1 @@
+Same 8192-element tile and identical algorithm, but reshaped to 512 threads x 4 uint4 per thread instead of 256 x 8. Per-thread data footprint drops from 32 to 16 registers, lifting occupancy from roughly 4 blocks/SM to 3 blocks of 512 threads (~75%), which should hide the per-block load -> look-back -> store bubble and push effective bandwidth toward the baseline's 731 GB/s.

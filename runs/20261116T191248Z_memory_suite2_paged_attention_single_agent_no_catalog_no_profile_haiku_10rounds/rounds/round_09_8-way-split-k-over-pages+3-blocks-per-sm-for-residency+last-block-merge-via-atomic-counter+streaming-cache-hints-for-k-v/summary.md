@@ -1,0 +1,1 @@
+Round 9: round-6 split-K design (8 splits, interleaved pages, last-block merge) with launch bounds raised to 3 blocks per SM, so more of the 4096-block grid is resident at once. Page unroll stays at 4. Expected: a small tail reduction if occupancy limits overlap; otherwise near round 6.

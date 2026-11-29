@@ -1,0 +1,1 @@
+Round 4: round-3 kernel with the page unroll raised from 4 to 8, which doubles the K/V bytes in flight per warp. Launch bounds keep 2 blocks per SM (128-register cap) to limit spills. Streaming K/V loads are kept. Expected: a small gain if memory latency still limits throughput; otherwise it is flat.

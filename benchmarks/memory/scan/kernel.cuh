@@ -5,9 +5,7 @@
 constexpr int SCAN_THREADS = 512;
 constexpr int SCAN_TILE = 2 * SCAN_THREADS;  // elements per block
 
-// Textbook work-efficient (Blelloch) scan of one 1024-element tile in shared memory: up-sweep, clear the root,
-// down-sweep, then add the element back for an inclusive result. The strided tree indices cause shared-memory bank
-// conflicts. block_sums (if not null) receives each tile's total.
+// Inclusive scan of one 1024-element tile. block_sums (if not null) receives each tile's total.
 __global__ void scan_kernel(const unsigned int* __restrict__ in, unsigned int* __restrict__ out,
                             unsigned int* __restrict__ block_sums, long long n) {
     __shared__ unsigned int temp[SCAN_TILE];
@@ -52,7 +50,7 @@ __global__ void add_tile_offsets(unsigned int* __restrict__ out, const unsigned 
         if (base + j < n) out[base + j] += offset;
 }
 
-// Scan tiles, recursively scan the tile totals, add them back: three passes over the data.
+// Scan tiles, recursively scan the tile totals, add them back.
 inline void scan_recursive(const unsigned int* in, unsigned int* out, long long n, cudaStream_t stream) {
     const long long tiles = (n + SCAN_TILE - 1) / SCAN_TILE;
     if (tiles == 1) {

@@ -6,11 +6,8 @@
 #include <cstddef>
 
 constexpr int PA_PAGE_SIZE = 16;   // tokens per KV page
-constexpr int PA_HEAD_DIM = 128;   // one thread per head dimension
+constexpr int PA_HEAD_DIM = 128;
 
-// One block per (query head, sequence), one thread per head dimension. Each token costs a block-wide dot product
-// (two barriers) and an online-softmax update. Every query head re-reads its KV head, so with grouped-query
-// attention each K/V byte is loaded num_q_heads / num_kv_heads times.
 __global__ void paged_attention_kernel(const __half* __restrict__ q, const __half* __restrict__ k_cache,
                                        const __half* __restrict__ v_cache, const int* __restrict__ block_table,
                                        const int* __restrict__ seq_lens, float* __restrict__ out, int num_q_heads,

@@ -1,0 +1,1 @@
+Round 6: round-5 split-K design with the split factor raised from 4 to 8. That gives 4096 blocks for the timed shape, so the tail from the longest sequences shrinks further and more blocks overlap. The workspace grows accordingly (about 8.5 MB static). Inner loop and streaming loads are unchanged.

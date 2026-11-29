@@ -40,7 +40,7 @@ function render() {
   state.details.clear();
   const r=state.run,s=r.summary,u=s.usage||{};
   const current=s.layout==='rounds';
-  $('overview').innerHTML=`<p class="eyebrow">SAVED RUN / ${s.method==='single_agent'?'SINGLE AGENT':'FINDER → FIXER'}</p><h1>${esc(s.benchmark)}</h1><div class="run-path">${esc(s.id)}</div><div class="meta">${badge(s.status)}${badge(s.mode)}${badge(s.model)}${badge('Effort: '+(s.reasoning_effort||'not recorded'))}</div><div class="stats">${[['Best vs baseline',speed(s.speedup)],['Best round',s.best||'—'],['Rounds',`${s.completed_rounds}/${s.target_rounds||'—'}`],['Correct rounds',current?`${s.correct} / ${s.rounds}`:'—'],['Model cost',u.cost_usd==null?'Unknown':`$${u.cost_usd.toFixed(4)}`],['Reasoning tokens',num(u.reasoning_tokens)]].map(([k,v])=>`<div class="stat"><strong>${esc(v)}</strong><span>${k}</span></div>`).join('')}</div>${s.reason?`<p class="muted">${esc(s.reason)}</p>`:''}`;
+  $('overview').innerHTML=`<p class="eyebrow">SAVED RUN / ${s.method==='single_agent'?'SINGLE AGENT':'FINDER → FIXER'}${s.rlm?' · RLM':''}</p><h1>${esc(s.benchmark)}</h1><div class="run-path">${esc(s.id)}</div><div class="meta">${badge(s.status)}${badge(s.mode)}${badge(s.model)}${badge('Effort: '+(s.reasoning_effort||'not recorded'))}</div><div class="stats">${[['Best vs baseline',speed(s.speedup)],['Best round',s.best||'—'],['Rounds',`${s.completed_rounds}/${s.target_rounds||'—'}`],['Correct rounds',current?`${s.correct} / ${s.rounds}`:'—'],['Model cost',u.cost_usd==null?'Unknown':`$${u.cost_usd.toFixed(4)}`],['Reasoning tokens',num(u.reasoning_tokens)]].map(([k,v])=>`<div class="stat"><strong>${esc(v)}</strong><span>${k}</span></div>`).join('')}</div>${s.reason?`<p class="muted">${esc(s.reason)}</p>`:''}`;
   if(!current){
     $('journey').innerHTML='';$('evaluations').innerHTML='';
     $('timeline').innerHTML=`<p class="empty">This run uses an older folder layout. Its saved files are listed below.</p>`+fold('Run context · configuration, hardware and usage',panel('Configuration',r.config)+panel('Benchmark contract',r.spec)+panel('Hardware',r.hardware)+panel('Usage',u))+(s.layout==='probe'?fold('Saved model responses','<div data-probe></div>'):'');
@@ -53,9 +53,24 @@ function render() {
 }
 // What Finder's read_profile(round) returns; other profiler files stay in "All saved artifacts".
 function profileView(r) {
-  const summary=r.path+'/profile/summary.json';
-  if(!state.run.files.some(f=>f.path===summary))return '<p class="muted">No profile: this round failed its checks or the run is source-only.</p>';
-  return `<div data-profile="${esc(summary)}" data-round="${r.number}"></div>`;
+  const summary=r.path+'/profile/summary.json',full=r.path+'/profile/profile.json';
+  const has=path=>state.run.files.some(f=>f.path===path);
+  let html='';
+  if(has(full))html+=fold('Full Nsight Compute profile · profile_kernel('+r.number+')',`<div data-full-profile="${esc(full)}"></div>`);
+  if(has(summary))html+=`<div data-profile="${esc(summary)}" data-round="${r.number}"></div>`;
+  if(html)return html;
+  if(state.run.summary.rlm&&r.results?.correct)return '<p class="muted">Not profiled: Finder did not call profile_kernel for this round.</p>';
+  return '<p class="muted">No profile: this round failed its checks or the run is source-only.</p>';
+}
+// profile.json from profile_kernel: show Nsight Compute's findings and section values; the rest stays in the file.
+function fullProfileView(raw,path) {
+  const p=JSON.parse(raw),rules=p.rules||[],sections=p.sections||[];
+  const lines=(p.source||[]).length,sass=(p.source||[]).reduce((n,l)=>n+(l.sass||[]).length,0);
+  const bySection={};for(const s of sections)(bySection[s.section]??=[]).push(`${s.name}: ${s.value??'—'} ${s.unit||''}`.trim());
+  return `<div class="meta">${badge(Object.keys(p.metrics||{}).length+' metrics')}${badge(sections.length+' section values')}${badge(rules.length+' rule findings')}${badge(lines+' source lines · '+sass+' SASS instructions')}</div>`+
+    panel('Nsight Compute rule findings',rules.map(r=>`[${r.type}] ${r.section} · ${r.rule}${r.estimated_speedup!=null?` (est. speedup ${r.estimated_speedup}${r.estimated_speedup_type?' '+r.estimated_speedup_type:''})`:''}\n${r.description}`).join('\n\n')||'None')+
+    panel('Section values',Object.entries(bySection).map(([k,v])=>`## ${k}\n${v.join('\n')}`).join('\n\n')||'None')+
+    `<p class="muted">Every metric and the per-line CUDA/SASS counters are in <code>${esc(path)}</code> (Artifacts).</p>`;
 }
 function agentProfile(raw,round) {
   const p=JSON.parse(raw);
@@ -63,11 +78,12 @@ function agentProfile(raw,round) {
     metrics:(p.metrics||[]).map(m=>({name:m.name,value:m.value,unit:m.unit||'',...(m.value==null?{raw_value:m.raw_value}:{})})),
     derived:p.derived||[],launch:p.launch||{},missing:p.missing||[]};
 }
+function spread(min,max) {return min==null||max==null?'':` (min ${Number(min).toFixed(4)}, max ${Number(max).toFixed(4)})`;}
 function roundView(r) {
   const results=r.results||{},perf=results.performance||{},c=results.correctness||{};
   const strategies=(results.strategies||[]).join(' · ')||(r.number===0?'Original kernel':'No selection');
   const checks=['build','cases','heldout','sanitizer'].map(k=>badge(`${k}: ${c[k]||'—'}`,c[k]==='passed'?'good':c[k]==='failed'?'bad':'')).join('');
-  const resultsBody=`<div class="meta">${badge(roundStatus(r),results.correct?'good':'bad')}${badge('vs baseline: '+speed(perf.speedup_vs_baseline))}${badge('time: '+(perf.ms==null?'—':Number(perf.ms).toFixed(4)+' ms'))}${badge('baseline: '+(perf.baseline_ms==null?'—':Number(perf.baseline_ms).toFixed(4)+' ms'))}${r.number?badge('attempts: '+(results.attempts??'—')):''}</div><div class="meta">${checks}</div>${c.error?`<p class="error">${esc(c.error)}</p>`:''}${panel('results.json',results)}`;
+  const resultsBody=`<div class="meta">${badge(roundStatus(r),results.correct?'good':'bad')}${badge('vs baseline: '+speed(perf.speedup_vs_baseline))}${badge('time: '+(perf.ms==null?'—':Number(perf.ms).toFixed(4)+' ms'+spread(perf.min_ms,perf.max_ms)))}${badge('baseline: '+(perf.baseline_ms==null?'—':Number(perf.baseline_ms).toFixed(4)+' ms'+spread(perf.baseline_min_ms,perf.baseline_max_ms)))}${r.number?badge('attempts: '+(results.attempts??'—')):''}</div><div class="meta">${checks}</div>${c.error?`<p class="error">${esc(c.error)}</p>`:''}${panel('results.json',results)}`;
   const failedAttempts=r.attempts.filter(a=>a.checked&&!a.correct).length;
   return `<details class="card round" id="round-${r.number}" data-search="${esc((r.name+' '+text(results)).toLowerCase())}" ${r.number===state.run.rounds[1]?.number?'open':''}><summary><strong class="summary-text">Round ${r.number}<small>${esc(strategies)}</small></strong>${badge(roundStatus(r),results.correct?'good':Object.keys(results).length?'bad':'')}${badge(speed(perf.speedup_vs_baseline)+' vs baseline')}${results.base_round!=null?badge('built on round '+results.base_round):''}${r.attempts.length?badge(`${r.attempts.length} ${r.attempts.length===1?'attempt':'attempts'}${failedAttempts?` · ${failedAttempts} failed`:''}`,failedAttempts?'bad':''):''}</summary><div class="body">${r.in_progress?'<p class="muted">This round is still running. Its kernel, profile, summary and results appear when it finishes.</p>':`<p class="run-path">${esc(r.path)}</p>${fold('Kernel',files(r.path+'/kernel/'))}${fold(state.run.summary.method==='single_agent'?'Profile · returned to the agent':'Profile · what Finder reads',profileView(r))}${fold('Summary',`<div data-file="${esc(r.path+'/summary.md')}" data-binary="false"></div>`)}${fold('Results · correctness & performance',resultsBody)}`}${r.number===0?'':`<div class="conversation" data-round-transcript="${r.number}"></div>`}</div></details>`;
 }
@@ -134,8 +150,19 @@ function transcriptEvent(event) {
       const answer=jsonAnswer(event.content);
       html+=transcriptCard(event,responseBody(event.content)+tokens+details,answer?'Response · JSON answer':'Response',preview(event.content));
     }
-    if(!hasReasoning&&!hasContent)html+=transcriptCard(event,'<p class="muted">No reasoning text or response text was saved for this turn; see its tool calls below.</p>'+tokens+details,'Model turn','Tool calls only');
+    if(!hasReasoning&&!hasContent)html+=transcriptCard(event,'<p class="muted">In this turn the model wrote no text and no visible reasoning; it only called a tool. The call follows below.</p>'+tokens+details,'Model turn','Only a tool call, no text');
     return html;
+  }
+  if(event.kind==='tool'&&event.name==='ipython') {
+    const args=parsed(event.arguments),code=typeof args?.code==='string'?args.code:text(args);
+    let body=panel('Python cell',code);
+    body+=event.error?panel('Cell error',event.error):event.has_output?panel('Cell output',event.output):'<p class="muted">No cell output saved.</p>';
+    const first=code.split('\n').find(line=>line.trim())||'';
+    return transcriptCard(event,body,'Python cell',first.slice(0,150));
+  }
+  if(event.kind==='feedback'){
+    const first=String(event.message||'').split('\n').find(line=>line.trim())||'';
+    return transcriptCard(event,panel('Message to the agent',event.message),'Controller / runtime feedback',first.slice(0,150));
   }
   if(event.kind==='tool') {
     const args=parsed(event.arguments);
@@ -165,7 +192,7 @@ function handoffSummary(trace) {
 async function roundTranscript(node) {
   const id=state.id,run=state.run,request=state.request;
   const round=run.rounds.find(r=>r.number===Number(node.dataset.roundTranscript));
-  const roles=round.traces.single_agent?['single_agent']:['finder','fixer'];
+  const roles=round.traces.single_agent||run.summary.method==='single_agent'?['single_agent']:['finder','fixer'];
   let responses=[],html='';
   try{responses=await events(id,run);}catch(e){html+=`<p class="error">Provider response log unavailable: ${esc(e.message)}</p>`;}
   for(const [index,role] of roles.entries()) {
@@ -173,7 +200,8 @@ async function roundTranscript(node) {
     const single=role==='single_agent';
     const label=single?'Agent':role[0].toUpperCase()+role.slice(1);
     const action=single?'Submit kernels':role==='finder'?'Pick base round & strategies':'Write the kernel & summary';
-    const explanation=single?'One conversation for the whole run. Each submit_kernel call is checked by the controller; this part covers the submissions of this round.':role==='finder'?'Reads earlier kernels, profiles and summaries, then chooses the round to build on and the strategies.':'Rewrites the chosen kernel; the controller checks each submission and sends failures back for repair.';
+    const rlm=run.summary.rlm;
+    const explanation=single?'One conversation for the whole run. Each submit_kernel call is checked by the controller; this part covers the submissions of this round.':rlm?(role==='finder'?'Runs Python in a sandboxed kernel: reads kernels and summaries, profiles rounds with profile_kernel and explores the JSON in code, then writes answer.json.':'Runs Python in a sandboxed kernel: reads the kernel, writes the new one into answer.json; the controller checks it and sends failures back for repair in the same kernel.'):role==='finder'?'Reads earlier kernels, profiles and summaries, then chooses the round to build on and the strategies.':'Rewrites the chosen kernel; the controller checks each submission and sends failures back for repair.';
     const selected=responses.filter(e=>e.round===round.number&&e.agent===actual);
     let trace={},loadError='';
     if(round.traces[role])try{trace=JSON.parse(await file(round.traces[role],id));}catch(e){loadError=e.message;}
@@ -204,11 +232,12 @@ async function events(id,run) {
 }
 document.addEventListener('toggle',async event=>{
   const detail=event.target;if(!(detail instanceof HTMLDetailsElement)||!detail.open)return;
-  const nodes=[...detail.querySelectorAll('[data-file],[data-profile],[data-round-transcript],[data-inspection],[data-probe]')].filter(n=>n.closest('details')===detail&&!n.dataset.loaded);
+  const nodes=[...detail.querySelectorAll('[data-file],[data-profile],[data-full-profile],[data-round-transcript],[data-inspection],[data-probe]')].filter(n=>n.closest('details')===detail&&!n.dataset.loaded);
   for(const node of nodes){node.dataset.loaded='true';node.textContent='Loading saved content…';try{
     if(node.hasAttribute('data-round-transcript'))await roundTranscript(node);
     else if(node.hasAttribute('data-inspection')){const saved=state.details.get(node.dataset.inspection);node.innerHTML=saved?(saved.fields?answerPanels(saved.title,saved.value):panel(saved.title,saved.value)):'<p>Refresh to reload this saved content.</p>';}
     else if(node.hasAttribute('data-probe'))node.innerHTML=(await events(state.id,state.run)).map(e=>fold(`Call ${esc(e.call_index)}`,panel('Saved response',e))).join('')||'<p>No saved model responses.</p>';
+    else if(node.hasAttribute('data-full-profile'))node.innerHTML=fullProfileView(await file(node.dataset.fullProfile),node.dataset.fullProfile);
     else if(node.hasAttribute('data-profile'))node.innerHTML=panel('read_profile('+node.dataset.round+')',agentProfile(await file(node.dataset.profile),Number(node.dataset.round)));
     else node.innerHTML=node.dataset.binary==='true'?'<p>Binary profiler report. Download to inspect in NVIDIA Nsight.</p>':panel(node.dataset.file,await file(node.dataset.file));
   }catch(e){node.dataset.loaded='';node.innerHTML=`<p class="error">${esc(e.message)} Close and reopen to retry.</p>`;}}

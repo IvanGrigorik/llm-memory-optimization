@@ -1,0 +1,10 @@
+Built on round 4 (fastest-tier kernel, and the most evolved base: scales and X_g already staged in shared memory, coalesced per-call quantization, only the weight + x global streams left).
+
+Findings from the source (Nsight Compute only produced a profile for round 0; rounds 1–4 report no row for `w4a16_gemm_kernel`, so this is source-based):
+- All three timed shapes sit ~2× (m=1, 44 µs), ~2× (m=16, 48 µs) and ~3.8× (m=64, 93 µs) above the 24 µs DRAM floor for 22.5 MB of weights, so DRAM is only ~500 GB/s — latency-bound, not bandwidth-bound.
+- The weight stream is prefetched 7 words deep (NB=8), but the int8 activation word is only 1-deep (`xb[2]`), so every k iteration issues a global `xq` load whose result is consumed in the next iteration — far less slack than the ~hundreds of cycles of latency. The same 8-lane column group also re-reads identical x bytes, so for m=64 the block re-fetches ~256 KB of xq per block (~88 MB of L1/L2 traffic).
+- Grids are 344 blocks (2.4 blocks/SM, ~19 of 48 warps resident, no second wave), so occupancy and wave imbalance cap memory-level parallelism.
+
+Selected strategies: stage the int8 activation tile in shared memory (one copy serves all 32 block columns) and/or preload the whole k-slice before the loop, deepen/independently issue the remaining loads and raise residency; then split-k across blocks with FP32 partials reduced in L2 to lift the grid to ≫142 blocks.
+
+`answer.json` written: `{"base_round": 4, "strategies": ["Exposed load latency (synchronous loads)", "Missing reuse", "Global atomics and cross-block exchange"]}`.

@@ -36,6 +36,7 @@
       // A repair follow-up is saved as a task entry; show the controller's feedback in order.
       if(step.step_number==null){
         if(step.repair)result.push({kind:'repair',role:'controller',index:++repairs,message:step.message??step.context??''});
+        else if(step.feedback)result.push({kind:'feedback',role:'controller',message:step.message??''});
         continue;
       }
       const event=linked.get(step);

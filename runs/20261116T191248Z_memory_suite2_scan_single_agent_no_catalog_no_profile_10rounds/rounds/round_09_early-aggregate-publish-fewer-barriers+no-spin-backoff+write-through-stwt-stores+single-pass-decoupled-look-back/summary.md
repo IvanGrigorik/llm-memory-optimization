@@ -1,0 +1,1 @@
+Keeps the round-6 restructure (warp 0 publishes the tile aggregate and finishes the look-back immediately after the flat warp-total scan, eliminating one of the three __syncthreads and folding the block prefix into the single offset pass) but removes the __nanosleep backoff that caused the round-6 regression. Stores use the better __stwt write-through hint and loads stay __ldcs.

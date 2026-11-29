@@ -47,7 +47,7 @@ def test_partial_config_merges_defaults_and_cli_overrides(tmp_path):
     {"limits": {"max_wall_minutes": True}},
     {"limits": {"max_wall_minutes": "unlimited"}},
     {"limits": {"max_wall_minutes": float("inf")}},
-    {"timing": {"batches": 1}},
+    {"timing": {"batches": 0}},
     {"limits": {"max_repairs": -1}},
     {"limits": {"max_kernel_revisions_per_round": 3}},
     {"method": "three_agent"},
@@ -107,6 +107,10 @@ def test_resume_uses_frozen_configuration(tmp_path, monkeypatch):
     assert calls == [((None, None, tmp_path.resolve()), {"resume": True})]
     assert cli.main(["optimize", "--resume", str(tmp_path), "--mode", "source_only"]) == 1
     assert len(calls) == 1
+    assert cli.main(["optimize", "--resume", str(tmp_path), "--max-rounds", "20"]) == 0
+    assert calls[1] == ((None, None, tmp_path.resolve()), {"resume": True, "max_rounds": 20})
+    assert cli.main(["optimize", "--benchmark", "example.yaml", "--max-rounds", "20"]) == 1
+    assert len(calls) == 2
 
 
 def test_gpu_lock_rejects_concurrent_job_and_symlink(tmp_path):

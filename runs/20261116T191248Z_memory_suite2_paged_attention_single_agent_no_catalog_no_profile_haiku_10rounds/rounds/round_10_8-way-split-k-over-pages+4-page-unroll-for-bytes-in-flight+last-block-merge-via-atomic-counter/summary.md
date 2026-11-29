@@ -1,0 +1,1 @@
+Round 10: round-6 configuration (8-way split-K over pages, 4-page unroll, 2 blocks per SM, last-block merge) with plain K/V loads instead of streaming hints, as a final low-risk check against the fastest kernel. Expected: performance close to round 6.

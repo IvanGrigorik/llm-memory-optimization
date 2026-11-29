@@ -1,0 +1,1 @@
+Round-6 design with a smaller chunk: 256 threads x 8 nonzeros = 2048 per block. Shared memory per block drops to about 12KB, allowing up to 8 resident blocks per SM. Same plain-store / straddler-atomic scheme, no memset, L1-bypassing x gathers. Tests whether the higher occupancy and finer work granularity beat round 6.

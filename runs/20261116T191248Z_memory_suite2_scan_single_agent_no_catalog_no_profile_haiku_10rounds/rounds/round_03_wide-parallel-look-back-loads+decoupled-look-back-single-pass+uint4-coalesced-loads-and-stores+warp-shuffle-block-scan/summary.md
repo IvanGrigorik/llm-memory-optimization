@@ -1,0 +1,1 @@
+Keeps the 256-thread, 4096-element-tile decoupled look-back scan but widens the look-back: each warp-0 round issues 8 independent status loads per lane (256 predecessors per memory round trip) instead of 32. This should cut the serial round trips per tile when the publish frontier lags behind many in-flight tiles, which is the likely limiter.

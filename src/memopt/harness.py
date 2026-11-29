@@ -199,7 +199,12 @@ class Harness:
                 record["candidate_process"] = candidate_run
                 candidate = _payload(candidate_run)
                 if candidate.get("correct", True) is not True:
-                    raise ValueError("Candidate failed its independent CPU/reference check")
+                    # The driver's own scalar diagnostics (shape, wrong-output count, first wrong value) say what broke.
+                    details = {key: value for key, value in candidate.items()
+                               if key not in ("correct", "outputs", "distribution", "seed")
+                               and isinstance(value, (int, float, str, bool))}  # never reveal how inputs are drawn
+                    raise ValueError("Candidate failed its independent CPU/reference check"
+                                     + (f" ({case.get('id', 'case')}: {json.dumps(details)[:400]})" if details else ""))
                 if "outputs" not in candidate:
                     raise ValueError("Candidate result is missing outputs")
                 mismatch = _compare(candidate["outputs"], reference["outputs"], float(self.spec.get("atol", 0)), float(self.spec.get("rtol", 0)))
@@ -211,7 +216,36 @@ class Harness:
             results.append(record)
         passed = all(record["status"] == "passed" for record in results)
         failures = [record["message"] for record in results if record["status"] == "failed"]
-        return {"status": "passed" if passed else "failed", "cases": results, "message": "Correctness passed" if passed else "; ".join(failures)}
+        message = "Correctness passed" if passed else "; ".join(failures)
+        hint = None if passed else self._crash_diagnosis(binary, results)
+        if hint:
+            message += "\n\n" + hint
+        return {"status": "passed" if passed else "failed", "cases": results, "message": message,
+                **({"crash_diagnosis": hint} if hint else {})}
+
+    def _crash_diagnosis(self, binary: str, results: list[dict[str, Any]]) -> str | None:
+        """When the candidate crashed, rerun its smallest crashed case under memcheck and return the first findings.
+
+        A bare "illegal memory access" or "invalid argument" does not say which kernel, line or API call failed.
+        """
+        crashed = [r for r in results if r.get("candidate_process", {}).get("returncode") not in (0, None)]
+        executable = shutil.which("compute-sanitizer")
+        if not crashed or not executable:
+            return None
+        case = min(crashed, key=lambda r: r["case"].get("size", 0))["case"]
+        argv = [executable, "--tool", "memcheck", "--print-limit", "3", "--show-backtrace", "device",
+                *self.command(binary, "check", case)]
+        if self.on_execute:
+            self.on_execute()
+        run = run_command(argv, cwd=Path(binary).resolve().parent, timeout=self._timeout("check"))
+        skip = ("COMPUTE-SANITIZER", "Saved host backtrace", "Host Frame", "Target application returned")
+        lines = [line.removeprefix("=========").strip() for line in (run["stdout"] + "\n" + run["stderr"]).splitlines()
+                 if line.startswith("=========") and line.removeprefix("=========").strip()
+                 and not any(word in line for word in skip)]
+        if not lines:
+            return None
+        text = "\n".join(lines[:24])[:2500]
+        return f"compute-sanitizer memcheck on case {case['id']} (first findings):\n{text}"
 
     def time(self, binary: str, case: dict, warmups: int, samples: int) -> dict[str, Any]:
         if samples < 1 or warmups < 0:

@@ -1,0 +1,11 @@
+**Diagnosis.** All three rounds so far failed in memory, not in the idea: round 1 read `x` out of bounds (lane-indexed shared/global row walk), round 2 misaligned 16 B shared stores from padding, round 3 seeded `y` through out-of-range stores from packed_w and published with global atomics from a block-level shared buffer. The baseline itself is a scalar, one-column-per-thread, uncoalesced-over-`k` loop that is DRAM-bound on 22 MiB of weights.
+
+**Plan (base round 0, rewrite from scratch):** dequantize int4 → FP16 once in `prepare_w4a16_weights` into a layout chosen for the hot kernel, written with an explicit uint4 store with exact bit layout (no 16-bit type punning, no extra buffer).
+
+- **Uncoalesced access (primary):** stage `x` rows in shared memory once per block; each lane owns 4 *consecutive* columns, so a lane's 16 B weight fetch covers its own 4 columns × 4 adjacent words and a warp issue is a contiguous 512 B run — no cross-lane shuffles, so no stride/rotation bug like round 3's.
+- **Missing reuse:** each dequantized weight lands in a register and is used by 8 accumulators (weight reuse) and the `x` tile by all block columns; k-loop chunked in BK=64 with a padded shared row and `__syncthreads` used only outside the k-loop.
+- **Unvectorized loads:** everything stays 32-bit B/lane: `uint4` weight windows, `uint4` x staging, `dump4`/`ldg4`-style staging avoids narrow misaligned paths; scale transform and nibble arithmetic done with integer ops on the packed words.
+
+I deliberately skip fp16-vector types and split-k/atomics this round (both caused crashes) and handle arbitrary `m` via `blockIdx.y` row tiles plus a guarded scalar/epilogue tail so `m = 3/33` cases cannot overrun.
+
+`answer.json` written: `{"base_round": 0, "strategies": ["Uncoalesced access", "Missing reuse", "Unvectorized loads"]}`.

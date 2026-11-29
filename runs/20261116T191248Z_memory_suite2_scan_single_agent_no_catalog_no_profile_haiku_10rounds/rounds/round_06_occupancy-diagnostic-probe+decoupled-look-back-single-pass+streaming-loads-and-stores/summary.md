@@ -1,0 +1,1 @@
+Diagnostic probe: the round-5 scan with 30 KB of unused dynamic shared memory per block (about 46 KB per block total), capping residency at 2 blocks per SM. Measures whether the kernel is bandwidth-bound (time about unchanged) or latency-bound (time grows). Not intended as the final kernel.

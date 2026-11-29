@@ -1,0 +1,1 @@
+Round-6 design with a larger chunk: 512 threads x 16 nonzeros = 8192 per block, about 38KB smem so two blocks (1024 threads) fit per SM. Fewer blocks and bounds entries, more work per block. Long-row list packed into three arrays. Keeps the plain-store / straddler-atomic scheme, no memset, and L1-bypassing x gathers.

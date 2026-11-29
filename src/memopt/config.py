@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from .strategies import catalog_source
+from .strategies import catalog_source, show_catalog
 from .retrying import retry_settings
 
 
@@ -85,7 +85,16 @@ def validate_config(config: dict) -> dict:
         _number(config["timeouts"].get(name), f"timeouts.{name}", 0, strict=True)
     for role in (("single_agent",) if method == "single_agent" else ("finder", "fixer")):
         _number(config["agent_steps"].get(role), f"agent_steps.{role}", 1, integer=True)
-    for name, minimum in (("warmups", 0), ("batches", 2), ("samples_per_batch", 1)):
+    rlm = config.get("rlm", {"enabled": False})
+    if not isinstance(rlm, dict) or type(rlm.get("enabled", False)) is not bool:
+        raise ValueError("rlm.enabled must be a boolean")
+    if rlm.get("enabled"):
+        if method == "single_agent" and not show_catalog(config):
+            raise ValueError("rlm.enabled with method single_agent needs strategy_guidance.show_catalog: true")
+        if not isinstance(rlm.get("kernel_python"), str) or not rlm["kernel_python"].strip():
+            raise ValueError("rlm.kernel_python must name the kernel interpreter")
+        _number(rlm.get("context_window"), "rlm.context_window", 32768, integer=True)
+    for name, minimum in (("warmups", 0), ("batches", 1), ("samples_per_batch", 1)):
         _number(config["timing"].get(name), f"timing.{name}", minimum, integer=True)
     model = config["model"]
     retry_settings(model)

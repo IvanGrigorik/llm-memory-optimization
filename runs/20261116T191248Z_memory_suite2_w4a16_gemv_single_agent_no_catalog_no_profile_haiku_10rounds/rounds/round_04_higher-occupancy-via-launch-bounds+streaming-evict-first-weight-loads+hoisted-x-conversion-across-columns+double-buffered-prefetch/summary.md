@@ -1,0 +1,1 @@
+Same kernel as round 3 (0.547 ms): streaming weight loads, 4 columns per warp, 8 warps per block, x staged in smem with per-pass barrier and next-pass prefetch. Only change: launch bounds raised to 3 blocks per SM (24 warps, register cap about 85) to get more latency hiding for the DRAM stream. Risk: register spills may cancel the occupancy gain.

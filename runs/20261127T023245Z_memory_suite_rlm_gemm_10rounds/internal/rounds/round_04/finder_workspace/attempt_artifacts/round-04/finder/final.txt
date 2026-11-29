@@ -1,0 +1,11 @@
+Building on round 3 (fastest correct, 0.7158 ms). Profile findings that drove the choice:
+
+- Tensor pipe 65.5% of elapsed, 72.9% of active; DRAM only 14%, L2 58%, L2 hit 97% → not memory-bound, the mma stream has gaps.
+- SM active 89.5% of elapsed (≈10% wave-quantization tail, inherent to 512 blocks / 142 SMs).
+- Recoverable stalls (per-source samples, 33.7k total): **barrier 26.6%** (all on the `__syncthreads` before the next-tile copy, 128 block-wide syncs per block), `wait` 18% and `mio_throttle` 10% + `lg_throttle` 5% (only 2 warps/scheduler, eligible warps 0.16, 220 regs → Block Limit Registers = 1, occupancy 16.7%).
+- `cp.async` shared **writes cost 12 wavefronts/instruction vs 4 ideal (3×)** because the +8-half padding breaks 16-B row contiguity; the ldmatrix read side is already ideal (4.0/inst, 0 bank conflicts).
+- Shared budget: padded 3-stage BK=32 = 81,408 B (1 block/SM). Unpadded/swizzled: BK=32 → 24,576 B/stage (4 stages = 98,304 B) and BK=64 → 49,152 B/stage (2 stages = 98,304 B), both under the 101,376 B opt-in cap.
+
+So the plan: cut the block-wide barrier rate (bigger BK / deeper stages in the freed budget), raise occupancy from 8 to 16 warps/SM by halving accumulators per thread (512 threads, 32×64 warp tile, 64 accs, `__launch_bounds__` ≤128 regs = 65,536 regs exactly), and replace the padding with an XOR swizzle that fixes the 3× cp.async write wavefronts and frees the shared memory. Keeping the 128×256 tile preserves the 96 B/output L2 traffic (L2 is already at 57%; a 128×128 tile would push it to ~95%).
+
+Wrote `answer.json` with `base_round: 3` and strategies `["Producer-consumer conflicts", "Exposed load latency (synchronous loads)", "Bank conflicts"]`.

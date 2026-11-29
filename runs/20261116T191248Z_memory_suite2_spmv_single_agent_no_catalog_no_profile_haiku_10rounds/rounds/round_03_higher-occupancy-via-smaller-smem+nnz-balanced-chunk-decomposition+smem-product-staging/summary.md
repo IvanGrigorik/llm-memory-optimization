@@ -1,0 +1,1 @@
+Round-1 design with chunk size reduced to 2048 nonzeros per block (256 threads x 8). Shared memory drops from 16KB to 8KB per block, so full thread occupancy (8 blocks/SM) is reachable, giving more loads in flight to hide gather latency. Cost: twice as many blocks and searches.

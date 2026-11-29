@@ -1,0 +1,8 @@
+Wrote `answer.json`: base round 0 with strategies **Uncoalesced access**, **Unvectorized loads**, **Exposed load latency (synchronous loads)**.
+
+Why: round 0 is the only correct round, and its profile shows exactly these three problems —
+- **Uncoalesced access**: 81% of all L2 sectors are "excessive" (10.2M of 12.7M), 2.89 of 32 bytes used per sector, because lanes read 4 B words strided by k/8. ncu's UncoalescedGlobalAccess rule fires (~43% estimated).
+- **Unvectorized loads**: 1.76M scalar 32-bit global loads; the scale read issues one 2-byte load per 128-weight group per thread with only ~21% warp-wide utilization.
+- **Exposed load latency**: `stall:long_scoreboard` dominates (6.3 cycles/instruction), only 0.24 eligible warps/scheduler, DRAM at 17% — need unrolled independent loads and one shared x tile per block, since the baseline grid (43 blocks) leaves ~70% of SMs idle at m=1.
+
+The plan for Fixer: grid sized from m (e.g. 4 rows × 256 cols per block) so every SM gets blocks; weights packed in `prepare_w4a16_weights` into per-column 16 B `uint4` slots plus a per-column group-scale copy so each warp streams aligned 128-bit loads; a single block-wide uint4-staged x tile reused across all columns in the block; and an inner loop unrolled over the 4 words of a slot so 16 loads are in flight before the `__dp4a`/accumulate, with `n`/`m` tails guarded.

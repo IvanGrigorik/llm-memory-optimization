@@ -1,0 +1,62 @@
+id: memory_embedding_bag
+description: 'EmbeddingBag with sum pooling, float32: a 4194304 x 128 table (2 GiB), 131072 bags of 0-63 Zipf-distributed indices (~4.1M lookups).'
+provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written for memopt memory suite 3.
+source_dir: ../memory/embedding_bag
+editable_paths:
+- kernel.cuh
+kernel_name: embedding_bag_kernel
+build:
+- nvcc
+- -O3
+- -lineinfo
+- -std=c++17
+- -arch={cuda_arch}
+- -Xcompiler
+- -fopenmp
+- '{source_dir}/driver.cu'
+- -o
+- '{binary}'
+run:
+- '{binary}'
+- --mode
+- '{mode}'
+- --size
+- '{size}'
+- --seed
+- '{seed}'
+- --warmups
+- '{warmups}'
+- --samples
+- '{samples}'
+atol: 0.0
+rtol: 0.0
+correctness_cases:
+- id: table_4M_x128_131K_bags_seed7
+  size: 4194304
+  seed: 7
+- id: tiny_1_row_seed5
+  size: 1
+  seed: 5
+- id: bags_0_63_5_dim3_seed13
+  size: 3
+  seed: 13
+- id: uniform_1000_rows_dim129_seed11
+  size: 1000
+  seed: 11
+- id: zipf_65536_rows_dim64_seed17
+  size: 65536
+  seed: 17
+performance_cases:
+- id: table_4M_x128_131K_bags
+  size: 4194304
+  seed: 23
+contract:
+  interface: 'launch_embedding_bag(const float* table, const int* indices, const int* offsets, float* out, int num_rows, int dim, int num_bags, long long num_indices, cudaStream_t stream)'
+  semantics: 'table is num_rows x dim, row-major. Bag b holds indices[offsets[b] .. offsets[b+1]); offsets has num_bags+1 entries, offsets[0] = 0, offsets[num_bags] = num_indices. out[b*dim + d] = sum over those k of table[indices[k]*dim + d]. Bags may be empty (out row = 0) and indices may repeat.'
+  dtype: 'float32 table and out, int32 indices and offsets. Accumulate in float32 or wider. Inputs must stay unchanged and every out element must be written.'
+  supported_sizes: 'Timed: 4194304 x 128 table, 131072 bags of 0-63 indices drawn from a Zipf-like distribution (roughly 30% of lookups hit the hottest 1% of rows), hot rows scattered across the table. Correctness also covers a 1x1 table, 3 bags of 0, 63 and 5 indices with dim = 3, a 1000 x 129 table with uniform indices, and a 65536 x 64 Zipf table. size selects the workload from the driver''s fixed table; all sizes are passed at run time and dim need not be a multiple of 4 or 32.'
+  observable_outputs: 'Every out element is compared exactly with a CPU sum (values are chosen so float32 sums are exact in any order), out is NaN-filled first, and all inputs must be unchanged. A 2048-value sample is also compared with the baseline kernel.'
+  timing: 'CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.'
+  cache_policy: 'The 2 GiB table is far above the 96 MiB L2; the hottest rows fit in it. out is 64 MiB.'
+  build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_embedding_bag on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver''s CPU reference), with no -rdc or extra library. kernel.cuh must define launch_embedding_bag and embedding_bag_kernel and include its own headers. launch_embedding_bag may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.'
+  restrictions: 'Only kernel.cuh may change. Preserve the launch_embedding_bag interface and the literal embedding_bag_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, tolerances, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions.'

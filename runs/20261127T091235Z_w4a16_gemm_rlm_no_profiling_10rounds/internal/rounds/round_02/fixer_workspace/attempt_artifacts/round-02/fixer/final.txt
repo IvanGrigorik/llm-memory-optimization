@@ -1,0 +1,10 @@
+Written to `answer.json`.
+
+**Root cause of the persistent out-of-bounds writes:** my pack kernel's writers (`float4`, then `int2`) covered 4× and then 2× the real buffer. The `packed_w` allocation is exactly `n*k/8` uints, so a "one 16 B vector per column per k-chunk" layout simply cannot fit.
+
+**Repair:** the pack kernel now writes with **the identical word layout and size as `qweight`** — one `unsigned int` per 8 weights of a column, holding 4+4 packed FP16 halves (values `k = 8w..8w+7`). Every store stays strictly inside `pw[col*(k/8) + w]` and `+1`. Dequantization still happens exactly once in `prepare`, so the hot kernel does no nibble unpacking and reads 16 B per column per 32 k values via `half4_to_float4`.
+
+Strategy changes are intact:
+- **Missing reuse:** the 16×16 `x` tile is staged once into padded shared memory (`[4][16][18]`, 16 B loads, zero-filled tail rows, `float2`-aligned reads) and reused by all 32 output columns for the whole k loop.
+- **Unvectorized loads:** 16 B weight loads, 16 B `x` loads, `float2` stores.
+- **Exposed load latency:** 16 `float4` accumulators per thread plus four independent weight streams unrolled 4× with prefetch, so global loads stay in flight during the FMAs.

@@ -1,0 +1,390 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "complete",
+  "spec": {
+    "id": "memory_paged_attention",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/paged_attention",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "canonical_b64_h32_kv8_seed7",
+        "size": 64,
+        "seed": 7
+      },
+      {
+        "id": "tiny_b1_len1_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "mha_b3_h4_partial_pages_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "mqa_b2_h16_kv1_seed13",
+        "size": 2,
+        "seed": 13
+      },
+      {
+        "id": "long_b1_len65536_seed17",
+        "size": 65536,
+        "seed": 17
+      },
+      {
+        "id": "gqa_b8_h8_kv2_len2048_seed19",
+        "size": 8,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "canonical_b64_h32_kv8",
+        "size": 64,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "paged_attention_kernel",
+    "atol": 3e-05,
+    "rtol": 0.001,
+    "description": "Decode attention over a paged KV cache: 64 sequences x 32 query heads (8 KV heads, grouped-query), head dim 128, 16-token pages, context lengths random in [1, 16384] (~615K tokens, ~2.5 GB of FP16 K and V).",
+    "provenance": "Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite 2.",
+    "contract": {
+      "interface": "launch_paged_attention(const __half* q, const __half* k_cache, const __half* v_cache, const int* block_table, const int* seq_lens, float* out, int batch, int num_q_heads, int num_kv_heads, int max_pages_per_seq, float scale, cudaStream_t stream)",
+      "semantics": "For each sequence b and query head h, with kv = h / (num_q_heads / num_kv_heads) and L = seq_lens[b]: s_t = scale * dot(q[b][h], K_t), out[b][h] = sum_t softmax(s)_t * V_t over tokens t < L. Token t of sequence b lives in physical page p = block_table[b * max_pages_per_seq + t / 16], slot t % 16; K_t = k_cache[((p * 16 + t % 16) * num_kv_heads + kv) * 128 + d], same layout for V. q and out are [batch][num_q_heads][128]. scale = 1/sqrt(128).",
+      "dtype": "q, K and V are FP16, out is FP32. Use FP32 (or wider) softmax statistics and accumulation; FP16 probabilities in the P*V product are fine. Inputs must stay unchanged and every output must be written.",
+      "supported_sizes": "HEAD_DIM = 128 and PAGE_SIZE = 16 are fixed. Timed: batch 64, 32 query heads, 8 KV heads, lengths uniform in [1, 16384], max_pages_per_seq 1024. Correctness also covers batch 1 with length 1, batch 3 with 4 heads (MHA) and lengths 17, 1, 33, batch 2 with 16 query heads on 1 KV head (MQA) and lengths 16384, 5, batch 1 with one 65536-token sequence (max_pages_per_seq 4096), and batch 8 with 8/2 heads and lengths up to 2048. Lengths are read from seq_lens on the device; num_q_heads is a multiple of num_kv_heads.",
+      "observable_outputs": "Every output is compared with a double-precision CPU softmax: |out - ref| <= 3e-5 + 1e-3 * |ref|, out is NaN-filled first, and inputs must be unchanged. Physical pages are shuffled; block-table entries past a sequence's last page are -1, and slots past its length (and spare pages) hold K = 0, V = 1000, so reading them fails the check. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.",
+      "cache_policy": "The canonical K and V cache (~2.5 GB) is far above the 96 MiB L2.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_paged_attention on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define launch_paged_attention and paged_attention_kernel and include its own headers. launch_paged_attention may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.",
+      "restrictions": "Only kernel.cuh may change. Preserve the launch_paged_attention interface and the literal paged_attention_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions. Lengths and page placement differ between seeds."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_paged_attention.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "api_key_env": "DEEPINFRA_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 32768,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 3,
+        "initial_delay_seconds": 1,
+        "delay_step_seconds": 2,
+        "max_delay_seconds": 30
+      },
+      "input_cost_per_million": 0.098,
+      "output_cost_per_million": 0.294
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "source_only",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": false
+    },
+    "method": "single_agent",
+    "agent_steps": {
+      "finder": 50,
+      "fixer": 50,
+      "single_agent": 150
+    },
+    "limits": {
+      "max_rounds": 10,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 10,
+      "batches": 5,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "c377e8c57389137169e820f1a94d6eeee6cdc1234cbe5d6d3538107accd5d08c"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_00/source",
+    "source_hash": "6d412e16d0cf5b49003d7090b8b0829518c4afecd01586d4c6601c6d30db7bca"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 10.409984099999999,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_00/source",
+      "source_hash": "6d412e16d0cf5b49003d7090b8b0829518c4afecd01586d4c6601c6d30db7bca",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_split-kv-flash-decoding+gqa-k-v-reuse-per-query-head-group+cp-async-double-buffered-page-staging+fp32-online-softmax-with-exp2",
+      "strategies": [
+        "split-KV flash decoding",
+        "GQA K/V reuse per query-head group",
+        "cp.async double-buffered page staging",
+        "fp32 online softmax with exp2"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Split-KV flash decoding: each block handles one (1024-token split, kv head, sequence), so K/V pages are fetched once per GQA group instead of once per query head (4x less DRAM traffic; the baseline runs at ~peak bandwidth with 4x redundancy). Pages are staged in shared memory with a cp.async 16B double buffer; one warp per query head (32 lanes x 4 dims), fp32 online softmax with exp2 (scale folded with log2 e) and a warp-uniform new-max branch. Partials (m,l,acc[128]) go to a scratch buffer combined by a tiny second kernel. Expect ~3x, memory bound.",
+      "error": null,
+      "ms": 2.63884807,
+      "speedup_vs_baseline": 3.903133403962889,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_01/attempt-1/source",
+      "source_hash": "2cfd1bfc917f9db355cad2d8666536a45d8fcd2595f94697099403dc85db7eed",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_01/attempt-1/build/kernel"
+    },
+    {
+      "round": 2,
+      "name": "round_02_split-kv-flash-decoding+gqa-k-v-reuse-per-query-head-group+cp-async-double-buffered-page-staging+larger-split-chunk-less-partial-traffic",
+      "strategies": [
+        "split-KV flash decoding",
+        "GQA K/V reuse per query-head group",
+        "cp.async double-buffered page staging",
+        "larger split chunk, less partial traffic"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Same split-KV flash-decoding kernel as round 1, with the split chunk doubled from 1024 to 2048 tokens. The main kernel already streams K/V at ~955 GB/s (DRAM roofline), so the only removable traffic is the split-partial scratch: write+read drops from ~35 MB to ~17 MB (1.4% -> 0.7%). Fewer, larger blocks (2176 active vs 4352) still give ~2.7 waves over 142 SMs. Expect a small (~0.5%) gain.",
+      "error": null,
+      "ms": 2.69516802,
+      "speedup_vs_baseline": 3.8555933518385985,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_02/attempt-2/source",
+      "source_hash": "cc2dd09963e827062b19083971d8d0aeb5eb4beb97c639241cae001dfc60d5db",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_02/attempt-2/build/kernel"
+    },
+    {
+      "round": 3,
+      "name": "round_03_split-kv-flash-decoding+gqa-k-v-reuse-per-query-head-group+cp-async-double-buffered-page-staging+kv-head-fastest-grid-for-dram-locality",
+      "strategies": [
+        "split-KV flash decoding",
+        "GQA K/V reuse per query-head group",
+        "cp.async double-buffered page staging",
+        "kv-head-fastest grid for DRAM locality"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Reverts to the round-1 chunk of 1024 tokens (round 2's 2048 was slower from coarser balance) and changes only the grid order: blockIdx.x is now the KV head and blockIdx.y the split, so the 8 blocks reading the same physical pages of a sequence are dispatched together and their 256 B strided rows tile one contiguous 32 KB page span, improving DRAM row locality. Everything else (cp.async double-buffered page staging, warp-per-query-head GQA reuse, exp2 online softmax, split combine kernel) is unchanged.",
+      "error": null,
+      "ms": 2.63884807,
+      "speedup_vs_baseline": 3.9462552309803876,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_03/attempt-1/source",
+      "source_hash": "fb298346a1105dc38dfe71335cb7fc3c784442f436de0f48791126004fc8351d",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_03/attempt-1/build/kernel"
+    },
+    {
+      "round": 4,
+      "name": "round_04_split-kv-flash-decoding+gqa-k-v-reuse-per-query-head-group+cp-async-double-buffered-page-staging+l2-evict-first-hint-on-k-v-stream",
+      "strategies": [
+        "split-KV flash decoding",
+        "GQA K/V reuse per query-head group",
+        "cp.async double-buffered page staging",
+        "L2 evict-first hint on K/V stream"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round-3 kernel (chunk 1024, kv-head-fastest grid) plus an L2 cache-policy hint: the streaming K/V cp.async loads now carry a createpolicy.fractional.L2::evict_first policy, so the 2.5 GB stream cannot evict the small split-partial buffer (17 MB) from the 96 MB L2. The partials then stay L2-resident across the write (main kernel) and read (combine kernel) and across timed iterations, removing up to 34 MB of DRAM traffic (~1.3%). The combine kernel now reads them with __ldcg. Everything else unchanged.",
+      "error": null,
+      "ms": 2.59583998,
+      "speedup_vs_baseline": 4.001584161593813,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_04/attempt-1/source",
+      "source_hash": "961bf94d9d9ffc6328527e043dc35c7f7511f9d9329d3727faf0e19fc5278dd3",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_04/attempt-1/build/kernel"
+    },
+    {
+      "round": 5,
+      "name": "round_05_split-kv-flash-decoding+gqa-k-v-reuse-per-query-head-group+single-buffer-stage-higher-occupancy+l2-evict-first-hint-on-k-v-stream",
+      "strategies": [
+        "split-KV flash decoding",
+        "GQA K/V reuse per query-head group",
+        "single-buffer stage, higher occupancy",
+        "L2 evict_first hint on K/V stream"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Occupancy experiment: the page stage is now single-buffered (8 KB shared memory instead of 16 KB), lifting the main kernel from 6 to ~10 resident blocks per SM (768 -> ~1280 threads) and raising per-SM in-flight bytes from 48 KB to ~80 KB, with the same barrier count per page. Everything else is kept from round 4 (chunk 1024, kv-head-fastest grid, L2 evict_first policy on the K/V stream, warp-per-query-head GQA reuse, exp2 online softmax, combine kernel). Expected: slightly higher achieved bandwidth; if the lost intra-block prefetch hurts, it will regress.",
+      "error": null,
+      "ms": 2.57284808,
+      "speedup_vs_baseline": 4.067927632944421,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_05/attempt-1/source",
+      "source_hash": "e43b379c96a7c2519359f91fe7512d7372a9bbfa7bfe7af0267806e52777f17a",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_05/attempt-1/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_split-kv-flash-decoding+gqa-k-v-reuse-per-query-head-group+single-buffer-stage-higher-occupancy+finer-512-token-splits-for-balance",
+      "strategies": [
+        "split-KV flash decoding",
+        "GQA K/V reuse per query-head group",
+        "single-buffer stage, higher occupancy",
+        "finer 512-token splits for balance"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round-5 kernel with the split chunk halved from 1024 to 512 tokens: 8704 active blocks instead of 4352 (finer load balancing, shorter drain at the end of the kernel, more scheduling slack), at the cost of doubling the split-partial buffer to 35 MB, which is cheap now that it stays L2-resident thanks to the evict_first policy on the K/V stream. Single-buffered 8 KB page stage, kv-head-fastest grid, warp-per-query-head GQA reuse, exp2 online softmax, all unchanged.",
+      "error": null,
+      "ms": 2.570224045,
+      "speedup_vs_baseline": 4.096576724695609,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_06/attempt-1/source",
+      "source_hash": "e82e2b6dbeef372b830a4260f4a33560b511b2588c3e58fade4200539694949f",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_06/attempt-1/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_split-kv-flash-decoding+two-kv-heads-per-block-512b-rows+single-buffer-page-staging+l2-evict-first-hint-on-k-v-stream",
+      "strategies": [
+        "split-KV flash decoding",
+        "two KV heads per block, 512B rows",
+        "single-buffer page staging",
+        "L2 evict_first hint on K/V stream"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Keeps the round-6 kernel but stages two adjacent KV heads per block (kvpb=2 when the head count is even and the block still fits in 512 threads), so every token's staged K/V row is 512 B contiguous instead of 256 B. Blocks are 256 threads / 16 KB staged, 6 per SM (1536 threads, 96 KB in flight per SM). Targets DRAM row-activation efficiency, the only remaining suspect now that the kernel streams at ~981 GB/s (above the 960 GB/s nominal peak). Fallback kvpb=1 for odd KV-head counts and MQA.",
+      "error": null,
+      "ms": 2.57126403,
+      "speedup_vs_baseline": 4.070850806402795,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_07/attempt-1/source",
+      "source_hash": "749604173a16c57c65199bab1c4b458d8694de1aabfa00bd208ad58275dabce3",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_07/attempt-1/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_split-kv-flash-decoding+gqa-k-v-reuse-per-query-head-group+l2-evict-last-pinned-split-partials+l2-evict-first-k-v-stream",
+      "strategies": [
+        "split-KV flash decoding",
+        "GQA K/V reuse per query-head group",
+        "L2 evict_last pinned split partials",
+        "L2 evict_first K/V stream"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Back to the round-6 kernel (chunk 512, single 8 KB page stage, 10 blocks/SM) with the split partials now stored through an L2 evict_last cache policy, so they are pinned in the 96 MB L2 and the write+read round trip (70 MB) never reaches DRAM; the K/V stream keeps its evict_first policy. Also dropped the redundant trailing __syncthreads in the common single-head-per-warp path. Expect a small gain if the partials were previously leaking to DRAM.",
+      "error": null,
+      "ms": 2.55692792,
+      "speedup_vs_baseline": 4.129693280520789,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "9e7222d51589696eafa17e3780ffb5081614f5b03cd1754243aa4fec016e0aa0",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_split-kv-flash-decoding+page-table-index-prefetch+l2-evict-last-pinned-split-partials+single-buffer-page-staging",
+      "strategies": [
+        "split-KV flash decoding",
+        "page-table index prefetch",
+        "L2 evict_last pinned split partials",
+        "single-buffer page staging"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round-8 kernel plus software prefetching of the page-table entry: the physical page index for iteration pg+1 is loaded (__ldg) before the cp.async copies for page pg are issued, so the dependent table load no longer stalls the head of every page iteration (it is hidden behind the ~8 KB copy wait). Everything else unchanged: chunk 512, single 8 KB page stage, kv-head-fastest grid, L2 evict_first on K/V, L2 evict_last on the pinned split partials, warp-per-query-head GQA reuse, exp2 online softmax.",
+      "error": null,
+      "ms": 2.55795193,
+      "speedup_vs_baseline": 4.142501673203843,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "b7f452473546f5c23d4fe1b28851dd68829a7913379ce6600d6aae1b4f135221",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_09/attempt-1/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_split-kv-flash-decoding+fused-last-block-split-reduction+l2-evict-last-pinned-partials+page-table-index-prefetch",
+      "strategies": [
+        "split-KV flash decoding",
+        "fused last-block split reduction",
+        "L2 evict_last pinned partials",
+        "page-table index prefetch"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Fuses the split reduction into the main kernel: after storing its partials (L2 evict_last), each block bumps a per-(sequence, kv head) atomic ticket and the last arriving block of that group combines all splits (__ldcg reads, __threadfence before/after the ticket) and resets the ticket, so the separate combine launch and its serial 35 MB L2 read disappear from the critical path. Keeps chunk 512, single 8 KB page stage, page-table prefetch, kv-head-fastest grid, L2 evict_first K/V stream, warp-per-query-head GQA reuse and exp2 online softmax.",
+      "error": null,
+      "ms": 2.6060000700000003,
+      "speedup_vs_baseline": 4.143349025312958,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_10/attempt-1/source",
+      "source_hash": "0087a6f0bae507a8f4fdf94559ff397838a44dfb6498d721b52235a5ba9ddf4c",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_10rounds/internal/rounds/round_10/attempt-1/build/kernel"
+    }
+  ],
+  "best": 10,
+  "round": 10,
+  "usage": {
+    "llm_calls": 15,
+    "gpu_invocations": 441,
+    "cost_usd": 0.13419120399999998,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 1424.232869881991,
+    "input_tokens": 1003415,
+    "output_tokens": 121961,
+    "reasoning_tokens": 78480,
+    "reasoning_tokens_reported_responses": 15,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 10 optimization rounds"
+}

@@ -1,0 +1,1 @@
+Round 3: round-1 kernel (4-page unroll, 256 threads, GQA sharing by 4 query heads) with streaming cache hints (__ldcs) on K and V loads. This isolates the effect of the load hint, since round 2 also reduced the unroll and was slower. Expected: small gain from less L2 pollution.

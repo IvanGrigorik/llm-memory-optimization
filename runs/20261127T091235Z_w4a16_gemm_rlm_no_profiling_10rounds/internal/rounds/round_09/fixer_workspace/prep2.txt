@@ -1,0 +1,71 @@
+
+// ---------------------------------------------------------------- prepare (untimed)
+// packed_w keeps qweight's word layout (4 B per 8 weights). Each scale group of a column
+// (4 source k-words = 4 packed words = one aligned 16 B block) is regrouped with three
+// neighbour groups (4 columns) into one 64-word tile, so in the hot kernel 16 consecutive
+// lanes read 16 consecutive 128 B blocks while k advances by a constant stride NW k-words
+// (odd in 128 B blocks, so every bank is swept over the k walk).
+// Lanes l and l^1 swap columns in the hot kernel, so the ^1 copies are stored negated.
+// packed_s: one FP16 scale per 2 columns and k tile, laid out [k tile][128 words].
+struct w4layout {
+    int gsz;    // source k-words per scale group (k / 128)
+    int nw;     // k-words advanced per hot-kernel k tile
+    int nsteps; // number of k tiles
+};
+
+__device__ __forceinline__ void w4_scales(const __half* __restrict__ scales, __half* __restrict__ packed_s, int n,
+                                          int kwords, int gsz, int nw, int nsteps) {
+    const int gsz_groups = kwords / gsz;
+    for (int tile = 0; tile < nsteps; ++tile) {
+        const int g0 = (tile * nw) / gsz;
+        for (int u = 0; u < 16; ++u) {                              // 16-column sets
+            const int c0 = u * 32;
+            for (int t = 0; t < 32; ++t) {                          // 2-column words
+                const int col = c0 + t;
+                const int g = g0 + (t & 7);
+                float sv = 0.f;
+                if (col < n && g < gsz_groups) sv = __half2float(scales[static_cast<std::size_t>(col) * gsz_groups + g]);
+                packed_s[static_cast<std::size_t>(tile) * 128 + u * 32 + t] =
+                    __float2half_rn((t & 1) ? -sv : sv);
+            }
+        }
+    }
+}
+__global__ void w4a16_prepare_kernel(const unsigned int* __restrict__ qweight, const __half* __restrict__ scales,
+                                     unsigned int* __restrict__ packed_w, __half* __restrict__ packed_s, int n,
+                                     int kwords, int gsz, int nw, int nsteps) {
+    const int col = blockIdx.y;
+    const int idx = blockIdx.z * blockDim.x + threadIdx.x;
+    const int in_tile = idx & 15;             // 0..15 inside a 64-word tile
+    const int tile = idx >> 4;                // k tile
+    if (in_tile >= 8 || tile >= nsteps) return;
+    const int swap = in_tile & 1;             // 0 = own column, 1 = the lane-swapped column
+    const int src = swap ? (col ^ 1) : col;
+    const int f = in_tile >> 1;               // 4-column group inside the 16-column set
+    const int b = (tile * nw) / 64;           // 64-word batch of the layout
+    const int q = tile - b * 4;               // k tile inside the batch
+    const int gidx = (tile * nw) / gsz + f;   // scale-group index of this 16 B block
+    const int si = gidx * gsz;                // first source k-word of the group
+    const float s = __half2float(scales[static_cast<std::size_t>(src) * (kwords / gsz) +
+                                        (gidx < kwords / gsz ? gidx : 0)]);
+    const __half2 mult = __float2half2_rn(swap ? -s : s);
+    unsigned int* const d = packed_w + static_cast<std::size_t>(col) * kwords + b * 64 + q * 16 + f * 4;
+    if (si + gsz <= kwords && f < 4) {
+        const unsigned int* qcol = qweight + static_cast<std::size_t>(src) * kwords;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const unsigned int w = qcol[si + r];
+            d[r] = h2u(__hmul2(__floats2half2_rn(static_cast<float>(static_cast<int>((w >> 0) & 15u) - 8),
+                                                 static_cast<float>(static_cast<int>((w >> 4) & 15u) - 8)),
+                               mult));
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) d[r] = 0u;
+    }
+    if (threadIdx.x == 0) {
+        __half* ps = packed_s + static_cast<std::size_t>(blockIdx.y) * nsteps * 64;
+        const __half* sc = scales + static_cast<std::size_t>(blockIdx.y) * (kwords / gsz);
+        w4_scales(sc, ps, n, kwords, gsz, nw, nsteps);
+    }
+}

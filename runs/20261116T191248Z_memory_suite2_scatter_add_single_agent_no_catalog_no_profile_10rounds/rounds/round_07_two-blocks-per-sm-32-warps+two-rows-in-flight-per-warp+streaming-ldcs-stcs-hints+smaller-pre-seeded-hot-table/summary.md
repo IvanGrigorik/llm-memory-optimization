@@ -1,0 +1,1 @@
+Trades hot-table coverage for occupancy: two blocks per SM (32 warps/SM vs 24) with __launch_bounds__(512,2), hot table shrunk to the top ~112 rows (61 KB dynamic shared per block). Also adds a two-rows-in-flight loop so each warp has 8 streamed loads outstanding. Kept the __ldcs/__stcs streaming hints that gave the big win last round.

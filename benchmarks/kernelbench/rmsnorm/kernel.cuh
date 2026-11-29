@@ -7,7 +7,6 @@
 // Input layout: [batch][features][inner], contiguous float32. RMS is taken over
 // the features dimension for every (batch, inner) position.
 
-// One thread per (batch, inner) position computes 1/rms into a temporary buffer.
 __global__ void rms_stats_kernel(const float* input, float* inverse_rms, int batch, int features,
                                  long long inner, float eps) {
     const long long position = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -21,7 +20,6 @@ __global__ void rms_stats_kernel(const float* input, float* inverse_rms, int bat
     inverse_rms[position] = 1.0f / sqrtf(squares / float(features) + eps);
 }
 
-// One thread per element divides by the RMS of its position.
 __global__ void rmsnorm_kernel(const float* input, const float* inverse_rms, float* output,
                                int batch, int features, long long inner) {
     const long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x;

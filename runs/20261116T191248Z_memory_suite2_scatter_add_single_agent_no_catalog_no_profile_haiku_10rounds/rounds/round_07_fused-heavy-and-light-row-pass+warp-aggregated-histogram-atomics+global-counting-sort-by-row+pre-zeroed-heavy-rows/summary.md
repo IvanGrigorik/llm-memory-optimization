@@ -1,0 +1,1 @@
+Variant of the fastest round: heavy-row items are 2048 entries and 2048 blocks handle them, and the histogram grid is raised to 16384 blocks to hide atomic latency. The counting-sort pipeline, warp-aggregated histogram, single table write per light row and pre-zeroed heavy rows are unchanged. Expected to trim the heavy-row tail and histogram stalls slightly.

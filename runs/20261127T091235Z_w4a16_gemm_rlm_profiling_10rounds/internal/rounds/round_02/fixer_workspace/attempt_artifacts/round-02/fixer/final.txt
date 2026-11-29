@@ -1,0 +1,11 @@
+Wrote `answer.json`.
+
+**Three root causes fixed:**
+
+1. **Misaligned 16-byte reads** — per-column weight slots were only 4 B aligned whenever `col % 4 != 0`. Weights are now staged into shared `ws[16][256]` with the *column* dimension contiguous, so every `int4` address is provably 16 B aligned (`c0`, `cs` multiples of 4; `n` a multiple of 256).
+2. **Zero output for `k=128`** — the step size (128 words) exceeded `k/8 = 16`, so the step loop ran zero times. One step is now exactly 16 words = 128 weights = one scale group, which divides every supported `k`.
+3. **Signed `__dp4a` on 0..15 nibbles** — codes 8..15 were read as negative. All `dp4a` operands are now unsigned, with `x` decoded to `xu = 16x + 128` (exact `uint8`).
+
+**Strategy coverage:** coalescing now comes from the shared-memory transpose the catalog prescribes (coalesced load into a tile, transposed read from shared), plus 16 B vector loads for both the weight tile and the x tile — the seed's 512 B-apart lane stride is gone.
+
+**Verification:** I simulated the full kernel (tile loop, steps, blocks, `k=512`, `m=3`, `n=256`) against a reference GEMM and got **max error 0.0**. That simulation is what caught the double-counted `1/16` and the x-tile row undercount that had silently limited staging to 32 of 64 rows. I could not compile or run on GPU here, so the controller's check is still the authority.

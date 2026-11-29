@@ -1,0 +1,89 @@
+id: memory_spmv_patterns
+description: 'CSR sparse matrix x dense vector, float32, timed on four sparsity patterns (power-law, banded, uniform random, road-like); the speedup is the geometric mean over the four.'
+provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written for memopt memory suite 3.
+source_dir: ../memory/spmv_patterns
+editable_paths:
+- kernel.cuh
+kernel_name: spmv_kernel
+build:
+- nvcc
+- -O3
+- -lineinfo
+- -std=c++17
+- -arch={cuda_arch}
+- -Xcompiler
+- -fopenmp
+- '{source_dir}/driver.cu'
+- -o
+- '{binary}'
+run:
+- '{binary}'
+- --mode
+- '{mode}'
+- --size
+- '{size}'
+- --seed
+- '{seed}'
+- --warmups
+- '{warmups}'
+- --samples
+- '{samples}'
+atol: 0.0
+rtol: 0.0
+correctness_cases:
+- id: powerlaw_16M_rows_seed7
+  size: 16777216
+  seed: 7
+- id: banded_4M_rows_seed7
+  size: 4194304
+  seed: 7
+- id: uniform_8M_rows_seed7
+  size: 8388608
+  seed: 7
+- id: road_32M_rows_seed7
+  size: 33554432
+  seed: 7
+- id: tiny_1x1_seed5
+  size: 1
+  seed: 5
+- id: uniform_1000x777_seed11
+  size: 1000
+  seed: 11
+- id: long_rows_3x1M_seed13
+  size: 3
+  seed: 13
+- id: uniform_64K_rows_x_4M_cols_seed17
+  size: 65536
+  seed: 17
+- id: banded_10007_seed29
+  size: 10007
+  seed: 29
+- id: road_50021_seed31
+  size: 50021
+  seed: 31
+- id: powerlaw_100003_seed19
+  size: 100003
+  seed: 19
+performance_cases:
+- id: powerlaw_16M_rows
+  size: 16777216
+  seed: 23
+- id: banded_4M_rows
+  size: 4194304
+  seed: 23
+- id: uniform_8M_rows
+  size: 8388608
+  seed: 23
+- id: road_32M_rows
+  size: 33554432
+  seed: 23
+contract:
+  interface: 'launch_spmv(const int* row_ptr, const int* col_idx, const float* values, const float* x, float* y, int rows, int cols, long long nnz, cudaStream_t stream)'
+  semantics: 'Standard CSR: y[r] = sum over e in [row_ptr[r], row_ptr[r+1]) of values[e] * x[col_idx[e]]. row_ptr has rows+1 entries, row_ptr[0] = 0 and row_ptr[rows] = nnz. Column indices are sorted within a row and may repeat. Rows may be empty (y[r] = 0).'
+  dtype: 'int32 indices, float32 values, x and y. Accumulate in float32 or wider. Inputs must stay unchanged and every y element must be written.'
+  supported_sizes: 'Timed patterns (all ~117M-136M nonzeros): power-law 16777216 x 16777216 (Pareto row lengths, mean ~8, a handful at 65536, uniformly random columns); banded 4194304 x 4194304 (32 entries per row within +-64 of the diagonal); uniform 8388608 x 8388608 (0-32 entries per row, uniformly random columns); road-like 33554432 x 33554432 (2-5 entries per row within +-4096 of the diagonal). Correctness also covers 1x1, 1000x777, 3 rows x 1M columns with lengths 0, 65536 and 5, 65536 x 4M columns (0-128 per row), and small banded, road and power-law matrices. size selects the workload from the driver''s fixed table; rows, cols and nnz are passed at run time and are arbitrary.'
+  observable_outputs: 'Every y element is compared exactly with a CPU sum (values are chosen so float32 sums are exact in any order), y is NaN-filled first, and all inputs must be unchanged. A 2048-value sample is also compared with the baseline kernel.'
+  timing: 'CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.'
+  cache_policy: 'Every timed matrix (0.9-1.3 GB) is far above the 96 MiB L2. x is 16-128 MiB: banded and road matrices touch x almost sequentially, power-law and uniform matrices gather it randomly.'
+  build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_spmv on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver''s CPU reference), with no -rdc or extra library. kernel.cuh must define launch_spmv and spmv_kernel and include its own headers. launch_spmv may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.'
+  restrictions: 'Only kernel.cuh may change. Preserve the launch_spmv interface and the literal spmv_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, tolerances, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions. The matrix structure differs between cases and seeds; one kernel must handle every pattern, and it must not detect the pattern by its size.'

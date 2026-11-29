@@ -1,0 +1,213 @@
+layout_version: 3
+benchmark:
+  id: memory_paged_attention
+  source_dir: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/paged_attention
+  editable_paths:
+  - kernel.cuh
+  build:
+  - nvcc
+  - -O3
+  - -lineinfo
+  - -std=c++17
+  - -arch={cuda_arch}
+  - -Xcompiler
+  - -fopenmp
+  - '{source_dir}/driver.cu'
+  - -o
+  - '{binary}'
+  run:
+  - '{binary}'
+  - --mode
+  - '{mode}'
+  - --size
+  - '{size}'
+  - --seed
+  - '{seed}'
+  - --warmups
+  - '{warmups}'
+  - --samples
+  - '{samples}'
+  correctness_cases:
+  - id: canonical_b64_h32_kv8_seed7
+    size: 64
+    seed: 7
+  - id: tiny_b1_len1_seed5
+    size: 1
+    seed: 5
+  - id: mha_b3_h4_partial_pages_seed11
+    size: 3
+    seed: 11
+  - id: mqa_b2_h16_kv1_seed13
+    size: 2
+    seed: 13
+  - id: long_b1_len65536_seed17
+    size: 65536
+    seed: 17
+  - id: gqa_b8_h8_kv2_len2048_seed19
+    size: 8
+    seed: 19
+  performance_cases:
+  - id: canonical_b64_h32_kv8
+    size: 64
+    seed: 23
+  kernel_name: paged_attention_kernel
+  atol: 3.0e-05
+  rtol: 0.001
+  description: 'Decode attention over a paged KV cache: 64 sequences x 32 query heads
+    (8 KV heads, grouped-query), head dim 128, 16-token pages, context lengths random
+    in [1, 16384] (~615K tokens, ~2.5 GB of FP16 K and V).'
+  provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written
+    for the memopt memory suite 2.
+  contract:
+    interface: launch_paged_attention(const __half* q, const __half* k_cache, const
+      __half* v_cache, const int* block_table, const int* seq_lens, float* out, int
+      batch, int num_q_heads, int num_kv_heads, int max_pages_per_seq, float scale,
+      cudaStream_t stream)
+    semantics: 'For each sequence b and query head h, with kv = h / (num_q_heads /
+      num_kv_heads) and L = seq_lens[b]: s_t = scale * dot(q[b][h], K_t), out[b][h]
+      = sum_t softmax(s)_t * V_t over tokens t < L. Token t of sequence b lives in
+      physical page p = block_table[b * max_pages_per_seq + t / 16], slot t % 16;
+      K_t = k_cache[((p * 16 + t % 16) * num_kv_heads + kv) * 128 + d], same layout
+      for V. q and out are [batch][num_q_heads][128]. scale = 1/sqrt(128).'
+    dtype: q, K and V are FP16, out is FP32. Use FP32 (or wider) softmax statistics
+      and accumulation; FP16 probabilities in the P*V product are fine. Inputs must
+      stay unchanged and every output must be written.
+    supported_sizes: 'HEAD_DIM = 128 and PAGE_SIZE = 16 are fixed. Timed: batch 64,
+      32 query heads, 8 KV heads, lengths uniform in [1, 16384], max_pages_per_seq
+      1024. Correctness also covers batch 1 with length 1, batch 3 with 4 heads (MHA)
+      and lengths 17, 1, 33, batch 2 with 16 query heads on 1 KV head (MQA) and lengths
+      16384, 5, batch 1 with one 65536-token sequence (max_pages_per_seq 4096), and
+      batch 8 with 8/2 heads and lengths up to 2048. Lengths are read from seq_lens
+      on the device; num_q_heads is a multiple of num_kv_heads.'
+    observable_outputs: 'Every output is compared with a double-precision CPU softmax:
+      |out - ref| <= 3e-5 + 1e-3 * |ref|, out is NaN-filled first, and inputs must
+      be unchanged. Physical pages are shuffled; block-table entries past a sequence''s
+      last page are -1, and slots past its length (and spare pages) hold K = 0, V
+      = 1000, so reading them fails the check. A 2048-value sample is also compared
+      with the baseline kernel.'
+    timing: CUDA events on the supplied stream around each launch; ten warmups and
+      paired batches versus the baseline (round 0). Allocation and input generation
+      are excluded.
+    cache_policy: The canonical K and V cache (~2.5 GB) is far above the 96 MiB L2.
+    build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data,
+      calls launch_paged_attention on a non-default stream and checks results. One
+      translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch>
+      -Xcompiler -fopenmp driver.cu (OpenMP is for the driver''s CPU reference), with
+      no -rdc or extra library. kernel.cuh must define launch_paged_attention and
+      paged_attention_kernel and include its own headers. launch_paged_attention may
+      launch several kernels and use temporary device memory it allocates and frees,
+      as long as all work stays on the supplied stream.'
+    restrictions: Only kernel.cuh may change. Preserve the launch_paged_attention
+      interface and the literal paged_attention_kernel name of the main kernel. Do
+      not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation.
+      Do not edit the driver, shapes, distributions, timing or checks, do not cache
+      results between calls, and do not special-case particular input values or distributions.
+      Lengths and page placement differ between seeds.
+  manifest_path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_paged_attention.yaml
+config:
+  model:
+    model_id: deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017
+    api_key_env: DEEPINFRA_API_KEY
+    stream: true
+    timeout: 120
+    max_tokens: 32768
+    reasoning_effort: high
+    retries:
+      enabled: true
+      max_attempts: 3
+      initial_delay_seconds: 1
+      delay_step_seconds: 2
+      max_delay_seconds: 30
+    input_cost_per_million: 0.098
+    output_cost_per_million: 0.294
+  cuda_arch: sm_89
+  sanitizer: required
+  mode: source_only
+  strategy_guidance:
+    source: memory_optimization_strategy.json
+    show_catalog: false
+  method: single_agent
+  agent_steps:
+    finder: 50
+    fixer: 50
+    single_agent: 150
+  limits:
+    max_rounds: 10
+    max_repairs: 3
+    max_llm_calls: 100000
+    max_gpu_invocations: 5000
+    max_wall_minutes: null
+    max_cost_usd: 20
+  timeouts:
+    build: 120
+    check: 600
+    timing: 180
+    profile: 600
+  timing:
+    warmups: 10
+    batches: 5
+    samples_per_batch: 20
+  profiling:
+    collect_systems: false
+hardware:
+  tools:
+    nvcc:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.venv/lib/python3.12/site-packages/nvidia/cu13/bin/nvcc
+      version: 'nvcc: NVIDIA (R) Cuda compiler driver
+
+        Copyright (c) 2005-2026 NVIDIA Corporation
+
+        Built on Fri_May_08_10:53:34_AM_PDT_2026
+
+        Cuda compilation tools, release 13.2, V13.2.86
+
+        Build cuda_13.2.r13.2/compiler.37953736_0'
+      returncode: 0
+    ncu:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/nsight-compute/nsight-compute-2026.1.1/ncu
+      version: 'NVIDIA (R) Nsight Compute Command Line Profiler
+
+        Copyright (c) 2018-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 37634170) (public-release)'
+      returncode: 0
+    nsys:
+      available: false
+      path: null
+    compute-sanitizer:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/sanitizer/bin/compute-sanitizer
+      version: 'NVIDIA (R) Compute Sanitizer
+
+        Copyright (c) 2020-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 38000597) (public-release)'
+      returncode: 0
+    nvidia-smi:
+      available: true
+      path: /usr/bin/nvidia-smi
+      version: 'NVIDIA-SMI version  : 595.99.02
+
+        NVML version        : 595.99
+
+        DRIVER version      : 595.99.02
+
+        CUDA Version        : 13.2'
+      returncode: 0
+  gpus:
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-7f2ae897-96ff-9468-693b-5edb72824d0f
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-d1387f31-7f66-4d45-b18f-d75d94401739
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  errors: []
+strategy_guidance:
+  prompt_set: memopt_prompts
+  source: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json
+  catalog_sha256: c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c
+  prompts_sha256: c377e8c57389137169e820f1a94d6eeee6cdc1234cbe5d6d3538107accd5d08c

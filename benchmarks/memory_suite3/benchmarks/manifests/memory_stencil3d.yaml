@@ -1,0 +1,65 @@
+id: memory_stencil3d
+description: 'Multi-step 3D 7-point Jacobi stencil, float32: 8 sweeps over a 512 x 512 x 512 grid (512 MiB per grid) with fixed boundary cells.'
+provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written for memopt memory suite 3.
+source_dir: ../memory/stencil3d
+editable_paths:
+- kernel.cuh
+kernel_name: stencil3d_kernel
+build:
+- nvcc
+- -O3
+- -lineinfo
+- -std=c++17
+- -arch={cuda_arch}
+- -Xcompiler
+- -fopenmp
+- '{source_dir}/driver.cu'
+- -o
+- '{binary}'
+run:
+- '{binary}'
+- --mode
+- '{mode}'
+- --size
+- '{size}'
+- --seed
+- '{seed}'
+- --warmups
+- '{warmups}'
+- --samples
+- '{samples}'
+atol: 1.0e-05
+rtol: 1.0e-05
+correctness_cases:
+- id: grid_512cubed_8steps_seed7
+  size: 512
+  seed: 7
+- id: single_cell_3steps_seed5
+  size: 1
+  seed: 5
+- id: grid_3x4x5_2steps_seed11
+  size: 60
+  seed: 11
+- id: grid_16cubed_0steps_seed13
+  size: 4096
+  seed: 13
+- id: grid_64x32x16_5steps_seed17
+  size: 32768
+  seed: 17
+- id: grid_129x65x33_7steps_seed19
+  size: 276705
+  seed: 19
+performance_cases:
+- id: grid_512cubed_8steps
+  size: 512
+  seed: 23
+contract:
+  interface: 'launch_stencil3d(const float* in, float* out, float* scratch, int nx, int ny, int nz, int steps, cudaStream_t stream)'
+  semantics: 'Grids are nx x ny x nz float32, x fastest: cell (i, j, k) is at i + nx*(j + ny*k). One sweep maps u to v: cells on the boundary (i, j or k equal to 0 or its maximum) are copied, every interior cell gets 0.5*u[p] + (sum of its six face neighbours)/12. out must hold the grid after `steps` sweeps starting from in (steps = 0: out is a copy of in). scratch is an nx*ny*nz float32 buffer the kernel may use freely; its initial content is undefined.'
+  dtype: 'float32 grids; any float32 arithmetic order (including FMA) is accepted. in must stay unchanged and every out element must be written.'
+  supported_sizes: 'Timed: 512 x 512 x 512 with 8 sweeps. Correctness also covers 1x1x1 (3 sweeps, all boundary), 3x4x5 (2 sweeps), 16x16x16 (0 sweeps), 64x32x16 (5 sweeps) and 129x65x33 (7 sweeps). size selects the workload from the driver''s fixed table; nx, ny, nz and steps are passed at run time and need not be multiples of 2, 4 or 32.'
+  observable_outputs: 'Every out element is compared with a float64 CPU reference within atol = rtol = 1e-5, out and scratch are NaN-filled first, and in must be unchanged. A 2048-value sample is also compared with the baseline kernel within the manifest tolerances.'
+  timing: 'CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.'
+  cache_policy: 'Each 512^3 grid is 512 MiB, far above the 96 MiB L2, so every separate sweep re-streams the whole grid from DRAM. Combining several sweeps per pass over a tile (temporal blocking) is allowed.'
+  build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_stencil3d on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver''s CPU reference), with no -rdc or extra library. kernel.cuh must define launch_stencil3d and stencil3d_kernel and include its own headers. launch_stencil3d may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.'
+  restrictions: 'Only kernel.cuh may change. Preserve the launch_stencil3d interface and the literal stencil3d_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, tolerances, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions. The result must be exactly `steps` Jacobi sweeps; do not change the update rule or skip sweeps.'

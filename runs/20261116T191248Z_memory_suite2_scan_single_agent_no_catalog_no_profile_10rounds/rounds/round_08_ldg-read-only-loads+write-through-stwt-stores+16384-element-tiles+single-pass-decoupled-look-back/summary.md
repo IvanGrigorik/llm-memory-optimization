@@ -1,0 +1,1 @@
+Same as the round-7 best with one change: bulk input loads use __ldg (non-coherent read-only path) instead of __ldcs (streaming evict-first), while output stores remain __stwt write-through. Tests whether the read-only cache path gives better streaming read throughput than the evict-first hint.

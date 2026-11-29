@@ -251,6 +251,23 @@ def test_resume_reruns_an_interrupted_round(experiment, monkeypatch):
     assert results(path, "round_01_missing-reuse")["performance"]["speedup_vs_baseline"] == pytest.approx(8.0)
 
 
+def test_resume_with_more_rounds_continues_a_completed_run(experiment, monkeypatch):
+    spec, config, path, _ = experiment
+    model = ScriptedModel(finder() + fixer(kernel(0.5)))
+    monkeypatch.setattr(loop, "create_model", lambda _: model)
+    loop.optimize(spec, config, path)
+    assert json.loads((path / "internal/checkpoint.json").read_text())["status"] == "complete"
+    with pytest.raises(ValueError, match="below"):
+        loop.optimize(None, None, path, resume=True, max_rounds=0)
+    model = ScriptedModel(finder(1, ["Missing reuse"]) + fixer(kernel(0.25)))
+    monkeypatch.setattr(loop, "create_model", lambda _: model)
+    loop.optimize(None, None, path, resume=True, max_rounds=2)
+    state = json.loads((path / "internal/checkpoint.json").read_text())
+    assert state["status"] == "complete" and state["round"] == 2 and state["config"]["limits"]["max_rounds"] == 2
+    assert "max_rounds: 2" in (path / "run.yaml").read_text()
+    assert results(path, "round_02_missing-reuse")["base_round"] == 1
+
+
 def test_finder_step_limit_records_a_failed_round(experiment, monkeypatch):
     _, _, path, _ = experiment
     actions = [("read_kernel", {"round": 0})] * 2

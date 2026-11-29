@@ -1,0 +1,387 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "complete",
+  "spec": {
+    "id": "memory_paged_attention",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/paged_attention",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "canonical_b64_h32_kv8_seed7",
+        "size": 64,
+        "seed": 7
+      },
+      {
+        "id": "tiny_b1_len1_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "mha_b3_h4_partial_pages_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "mqa_b2_h16_kv1_seed13",
+        "size": 2,
+        "seed": 13
+      },
+      {
+        "id": "long_b1_len65536_seed17",
+        "size": 65536,
+        "seed": 17
+      },
+      {
+        "id": "gqa_b8_h8_kv2_len2048_seed19",
+        "size": 8,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "canonical_b64_h32_kv8",
+        "size": 64,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "paged_attention_kernel",
+    "atol": 3e-05,
+    "rtol": 0.001,
+    "description": "Decode attention over a paged KV cache: 64 sequences x 32 query heads (8 KV heads, grouped-query), head dim 128, 16-token pages, context lengths random in [1, 16384] (~615K tokens, ~2.5 GB of FP16 K and V).",
+    "provenance": "Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite 2.",
+    "contract": {
+      "interface": "launch_paged_attention(const __half* q, const __half* k_cache, const __half* v_cache, const int* block_table, const int* seq_lens, float* out, int batch, int num_q_heads, int num_kv_heads, int max_pages_per_seq, float scale, cudaStream_t stream)",
+      "semantics": "For each sequence b and query head h, with kv = h / (num_q_heads / num_kv_heads) and L = seq_lens[b]: s_t = scale * dot(q[b][h], K_t), out[b][h] = sum_t softmax(s)_t * V_t over tokens t < L. Token t of sequence b lives in physical page p = block_table[b * max_pages_per_seq + t / 16], slot t % 16; K_t = k_cache[((p * 16 + t % 16) * num_kv_heads + kv) * 128 + d], same layout for V. q and out are [batch][num_q_heads][128]. scale = 1/sqrt(128).",
+      "dtype": "q, K and V are FP16, out is FP32. Use FP32 (or wider) softmax statistics and accumulation; FP16 probabilities in the P*V product are fine. Inputs must stay unchanged and every output must be written.",
+      "supported_sizes": "HEAD_DIM = 128 and PAGE_SIZE = 16 are fixed. Timed: batch 64, 32 query heads, 8 KV heads, lengths uniform in [1, 16384], max_pages_per_seq 1024. Correctness also covers batch 1 with length 1, batch 3 with 4 heads (MHA) and lengths 17, 1, 33, batch 2 with 16 query heads on 1 KV head (MQA) and lengths 16384, 5, batch 1 with one 65536-token sequence (max_pages_per_seq 4096), and batch 8 with 8/2 heads and lengths up to 2048. Lengths are read from seq_lens on the device; num_q_heads is a multiple of num_kv_heads.",
+      "observable_outputs": "Every output is compared with a double-precision CPU softmax: |out - ref| <= 3e-5 + 1e-3 * |ref|, out is NaN-filled first, and inputs must be unchanged. Physical pages are shuffled; block-table entries past a sequence's last page are -1, and slots past its length (and spare pages) hold K = 0, V = 1000, so reading them fails the check. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.",
+      "cache_policy": "The canonical K and V cache (~2.5 GB) is far above the 96 MiB L2.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_paged_attention on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define launch_paged_attention and paged_attention_kernel and include its own headers. launch_paged_attention may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.",
+      "restrictions": "Only kernel.cuh may change. Preserve the launch_paged_attention interface and the literal paged_attention_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions. Lengths and page placement differ between seeds."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_paged_attention.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "anthropic/claude-haiku-5-5",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 32768,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 3,
+        "initial_delay_seconds": 1,
+        "delay_step_seconds": 2,
+        "max_delay_seconds": 30
+      },
+      "input_cost_per_million": 0.1,
+      "output_cost_per_million": 0.5
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "source_only",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": false
+    },
+    "method": "single_agent",
+    "agent_steps": {
+      "finder": 50,
+      "fixer": 50,
+      "single_agent": 150
+    },
+    "limits": {
+      "max_rounds": 10,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 10,
+      "batches": 5,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "c377e8c57389137169e820f1a94d6eeee6cdc1234cbe5d6d3538107accd5d08c"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_00/source",
+    "source_hash": "6d412e16d0cf5b49003d7090b8b0829518c4afecd01586d4c6601c6d30db7bca"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 11.25067235,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_00/source",
+      "source_hash": "6d412e16d0cf5b49003d7090b8b0829518c4afecd01586d4c6601c6d30db7bca",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_gqa-head-sharing-across-query-heads+16-byte-vectorized-kv-loads+unroll-loads-for-memory-parallelism+warp-shuffle-and-shared-memory-merge",
+      "strategies": [
+        "GQA head sharing across query heads",
+        "16-byte vectorized KV loads",
+        "unroll loads for memory parallelism",
+        "warp shuffle and shared-memory merge"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 1: one block per (KV head, sequence, group of 4 query heads) so GQA heads share each K/V load. 256 threads = 8 warps, 2 token streams per warp (16 lanes per token, 8 dims per lane, 16-byte loads). Blocks walk pages; stream s takes token s of each page, so the page lookup is shared. Loads are unrolled 4 pages deep for memory-level parallelism. Dot products use 16-lane xor shuffles, and online softmax state stays in registers per lane group. Streams merge in-warp by shuffle, then across warps through shared memory. Expected: several-fold speedup from removing per-token block barriers and redundant K/V reads.",
+      "error": null,
+      "ms": 2.65113592,
+      "speedup_vs_baseline": 3.9036309575557335,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_01/attempt-1/source",
+      "source_hash": "4ec5578319e6fd18c8bfbfb323c8ef1c53dc9df40c4b873e50b67dabecca8556",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_01/attempt-1/build/kernel"
+    },
+    {
+      "round": 2,
+      "name": "round_02_3-blocks-per-sm-for-residency+streaming-cache-hints-for-k-v+2-page-unroll-to-limit-registers+gqa-head-sharing-across-query-heads",
+      "strategies": [
+        "3 blocks per SM for residency",
+        "streaming cache hints for K/V",
+        "2-page unroll to limit registers",
+        "GQA head sharing across query heads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 2: same GQA-shared block layout as round 1. Unroll reduced to 2 pages and launch bounds set to 3 blocks per SM (about 80 registers) so most of the 512 blocks are resident together and tail imbalance shrinks. K/V loads use streaming cache hints (__ldcs) because each byte is read once. Expected: a small gain from better residency and less cache pollution, near the bandwidth limit.",
+      "error": null,
+      "ms": 2.8280799400000003,
+      "speedup_vs_baseline": 3.7368164175726934,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_02/attempt-1/source",
+      "source_hash": "78c7111e77a08213661d11c5ec3b94770fb3d15de78de46455ed6d7e94bad76d",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_02/attempt-1/build/kernel"
+    },
+    {
+      "round": 3,
+      "name": "round_03_streaming-cache-hints-for-k-v+4-page-unroll-for-memory-parallelism+gqa-head-sharing-across-query-heads",
+      "strategies": [
+        "streaming cache hints for K/V",
+        "4-page unroll for memory parallelism",
+        "GQA head sharing across query heads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 3: round-1 kernel (4-page unroll, 256 threads, GQA sharing by 4 query heads) with streaming cache hints (__ldcs) on K and V loads. This isolates the effect of the load hint, since round 2 also reduced the unroll and was slower. Expected: small gain from less L2 pollution.",
+      "error": null,
+      "ms": 2.645936015,
+      "speedup_vs_baseline": 4.063554046298432,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_03/attempt-1/source",
+      "source_hash": "1af8fa13a03029348dcd3017e01fa2e847a418913af96aaf38e4b992dba6a307",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_03/attempt-1/build/kernel"
+    },
+    {
+      "round": 4,
+      "name": "round_04_8-page-unroll-for-more-bytes-in-flight+streaming-cache-hints-for-k-v+gqa-head-sharing-across-query-heads",
+      "strategies": [
+        "8-page unroll for more bytes in flight",
+        "streaming cache hints for K/V",
+        "GQA head sharing across query heads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 4: round-3 kernel with the page unroll raised from 4 to 8, which doubles the K/V bytes in flight per warp. Launch bounds keep 2 blocks per SM (128-register cap) to limit spills. Streaming K/V loads are kept. Expected: a small gain if memory latency still limits throughput; otherwise it is flat.",
+      "error": null,
+      "ms": 2.736640095,
+      "speedup_vs_baseline": 4.079139240996906,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_04/attempt-1/source",
+      "source_hash": "ebc978b9a9c71407a0512d4e8012407ea55ec12ac3739bbd08a3af9345516023",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_04/attempt-1/build/kernel"
+    },
+    {
+      "round": 5,
+      "name": "round_05_split-k-over-pages-with-interleaving+last-block-merge-via-atomic-counter+gqa-head-sharing-across-query-heads+streaming-cache-hints-for-k-v",
+      "strategies": [
+        "split-K over pages with interleaving",
+        "last-block merge via atomic counter",
+        "GQA head sharing across query heads",
+        "streaming cache hints for K/V"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 5: split-K over pages. Each (sequence, KV head, head group) is split across 4 blocks with interleaved pages, which shortens the tail from the longest sequences and adds blocks. Partial softmax states (m, l, unnormalized acc) go to a static device workspace. The last block to finish for a group merges them with a fence-plus-atomic counter and resets the counter. Falls back to a single split if the workspace capacity is exceeded. Keeps the round-3 inner loop (4-page unroll, streaming loads).",
+      "error": null,
+      "ms": 2.58851194,
+      "speedup_vs_baseline": 4.235168333818851,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_05/attempt-1/source",
+      "source_hash": "af4cccd773801ef7df53d79d0e4bf7d2a9a828dd60b80bae7a253092d5a41486",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_05/attempt-1/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_8-way-split-k-over-pages+last-block-merge-via-atomic-counter+gqa-head-sharing-across-query-heads+streaming-cache-hints-for-k-v",
+      "strategies": [
+        "8-way split-K over pages",
+        "last-block merge via atomic counter",
+        "GQA head sharing across query heads",
+        "streaming cache hints for K/V"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 6: round-5 split-K design with the split factor raised from 4 to 8. That gives 4096 blocks for the timed shape, so the tail from the longest sequences shrinks further and more blocks overlap. The workspace grows accordingly (about 8.5 MB static). Inner loop and streaming loads are unchanged.",
+      "error": null,
+      "ms": 2.59583998,
+      "speedup_vs_baseline": 4.36150158994007,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_06/attempt-1/source",
+      "source_hash": "d849321c168607e365d931f322d33f10c68f9429e4e3465185d059dfb5a88a24",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_06/attempt-1/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_16-way-split-k-over-pages+last-block-merge-via-atomic-counter+gqa-head-sharing-across-query-heads+streaming-cache-hints-for-k-v",
+      "strategies": [
+        "16-way split-K over pages",
+        "last-block merge via atomic counter",
+        "GQA head sharing across query heads",
+        "streaming cache hints for K/V"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 7: same split-K design as round 6, with the split factor raised from 8 to 16. That gives 8192 blocks for the timed shape, so the tail shrinks further, at the cost of a larger workspace (about 17 MB static) and more last-block merge work. Inner loop, streaming loads and fallback path are unchanged.",
+      "error": null,
+      "ms": 2.62553596,
+      "speedup_vs_baseline": 4.260512261275599,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_07/attempt-1/source",
+      "source_hash": "4a4665e5f16c38c06acdc9161f9a7fd29081a0608561a87292123dba685de374",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_07/attempt-1/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_8-way-split-k-over-pages+8-page-unroll-for-bytes-in-flight+last-block-merge-via-atomic-counter+streaming-cache-hints-for-k-v",
+      "strategies": [
+        "8-way split-K over pages",
+        "8-page unroll for bytes in flight",
+        "last-block merge via atomic counter",
+        "streaming cache hints for K/V"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 8: round-6 split-K design (8 splits, interleaved pages, last-block merge) with the page unroll raised from 4 to 8, so each warp keeps more K/V loads in flight. Launch bounds keep 2 blocks per SM. Expected: a small gain if memory latency still limits throughput at the split granularity; otherwise close to round 6.",
+      "error": null,
+      "ms": 2.630656,
+      "speedup_vs_baseline": 4.3323946194409295,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "5aa2a4ddff35ef593c40a25aaf2f4ffa5020a04502a7d2b284cded68e0435a90",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_8-way-split-k-over-pages+3-blocks-per-sm-for-residency+last-block-merge-via-atomic-counter+streaming-cache-hints-for-k-v",
+      "strategies": [
+        "8-way split-K over pages",
+        "3 blocks per SM for residency",
+        "last-block merge via atomic counter",
+        "streaming cache hints for K/V"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 9: round-6 split-K design (8 splits, interleaved pages, last-block merge) with launch bounds raised to 3 blocks per SM, so more of the 4096-block grid is resident at once. Page unroll stays at 4. Expected: a small tail reduction if occupancy limits overlap; otherwise near round 6.",
+      "error": null,
+      "ms": 4.624383925,
+      "speedup_vs_baseline": 2.4304695354635806,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "130f560dbbe887f802a7c8d9d25ee4cf1da7b76f82c77a62c7b3d85305fcab60",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_09/attempt-1/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_8-way-split-k-over-pages+4-page-unroll-for-bytes-in-flight+last-block-merge-via-atomic-counter",
+      "strategies": [
+        "8-way split-K over pages",
+        "4-page unroll for bytes in flight",
+        "last-block merge via atomic counter"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 10: round-6 configuration (8-way split-K over pages, 4-page unroll, 2 blocks per SM, last-block merge) with plain K/V loads instead of streaming hints, as a final low-risk check against the fastest kernel. Expected: performance close to round 6.",
+      "error": null,
+      "ms": 2.63372803,
+      "speedup_vs_baseline": 4.324656065569534,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_10/attempt-1/source",
+      "source_hash": "1f69595f683f4233040209102be1edb59b3b77007f58164bd0c99aff887efaaf",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261116T191248Z_memory_suite2_paged_attention_single_agent_no_catalog_no_profile_haiku_10rounds/internal/rounds/round_10/attempt-1/build/kernel"
+    }
+  ],
+  "best": 6,
+  "round": 10,
+  "usage": {
+    "llm_calls": 16,
+    "gpu_invocations": 441,
+    "cost_usd": 0.14144430000000002,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 868.2990686810081,
+    "input_tokens": 955263,
+    "output_tokens": 91836,
+    "reasoning_tokens": 33217,
+    "reasoning_tokens_reported_responses": 16,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 10 optimization rounds"
+}

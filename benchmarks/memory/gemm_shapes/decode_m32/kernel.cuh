@@ -12,12 +12,7 @@ constexpr bool ROW_TAIL = M % BM != 0;                   // only rows can be rag
 static_assert(N % BN == 0 && K % BK == 0, "N and K must be multiples of the tile");
 }  // namespace gemm_baseline
 
-// C[M,N] = A[M,K] * B[K,N], all row-major. Each block computes a 64x64 tile of C.
-// Per 16-wide K step, the block copies the A and B tiles from global into shared
-// memory with scalar half loads, waits at __syncthreads, runs the WMMA 16x16x16
-// multiplies, and waits again. There is one shared-memory stage, no padding, and no
-// copy/compute overlap. Each warp stages its accumulators through shared memory and
-// stores them with scalar writes (rows past M are skipped when M is not a multiple of 64).
+// C[M,N] = A[M,K] * B[K,N], all row-major.
 __global__ void __launch_bounds__(128) gemm_kernel(const __half* __restrict__ A, const __half* __restrict__ B,
                                                    float* __restrict__ C) {
     using namespace nvcuda;

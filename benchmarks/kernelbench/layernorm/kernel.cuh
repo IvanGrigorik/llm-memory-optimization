@@ -4,8 +4,6 @@
 #include <cuda_runtime.h>
 #include <cmath>
 
-// One 256-thread block per row: a mean pass, a variance pass and a write pass,
-// each streaming the whole row from global memory.
 __global__ void layernorm_kernel(const float* input, const float* weight, const float* bias,
                                  float* output, int rows, long long cols, float eps) {
     const int row = blockIdx.x;

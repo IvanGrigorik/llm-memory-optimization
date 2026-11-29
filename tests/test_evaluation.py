@@ -21,6 +21,8 @@ def test_speedup_is_median_ratio_and_geometric_mean_across_cases():
     assert result["cases"]["small"]["speedup_vs_baseline"] == pytest.approx(2.0)
     assert result["cases"]["large"]["speedup_vs_baseline"] == pytest.approx(9.0)
     assert result["speedup_vs_baseline"] == pytest.approx(math.sqrt(2.0 * 9.0))
+    assert result["min_ms"] == pytest.approx(1.9) and result["max_ms"] == pytest.approx(2.1)
+    assert result["baseline_min_ms"] == pytest.approx(3.8) and result["baseline_max_ms"] == pytest.approx(4.2)
 
 
 @pytest.mark.parametrize("value", [0, -1, np.nan, np.inf, -np.inf])
@@ -85,3 +87,15 @@ def test_measure_aborts_when_a_driver_timing_fails(tmp_path):
         measure(harness, "baseline", "candidate", {"performance_cases": [{"id": "small", "size": 1}]}, config,
                 tmp_path / "measurements.json")
     assert len(harness.calls) == 2
+
+
+def test_default_timing_is_two_warmups_and_twenty_runs_per_kernel(tmp_path):
+    from memopt.config import load_config
+    config = load_config()
+    assert config["timing"] == {"warmups": 2, "batches": 1, "samples_per_batch": 20}
+    harness = TimingHarness()
+    result = measure(harness, "baseline", "candidate", {"performance_cases": [{"id": "small", "size": 1}]},
+                     config, tmp_path / "raw.json")
+    assert harness.calls == [("baseline", "small", 2, 20), ("candidate", "small", 2, 20)]
+    assert result["ms"] == result["min_ms"] == result["max_ms"] == pytest.approx(3.2)
+    assert result["baseline_ms"] == pytest.approx(4.0) and result["speedup_vs_baseline"] == pytest.approx(1.25)

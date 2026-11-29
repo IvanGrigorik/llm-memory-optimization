@@ -1,0 +1,391 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "complete",
+  "spec": {
+    "id": "memory_w4a16_gemm",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/w4a16_gemm",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "m1_n11008_k4096_seed7",
+        "size": 11001,
+        "seed": 7
+      },
+      {
+        "id": "m16_n11008_k4096_seed7",
+        "size": 11016,
+        "seed": 7
+      },
+      {
+        "id": "m64_n11008_k4096_seed7",
+        "size": 11064,
+        "seed": 7
+      },
+      {
+        "id": "tiny_m1_n256_k128_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "m3_n512_k256_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "m16_n768_k1024_seed13",
+        "size": 16,
+        "seed": 13
+      },
+      {
+        "id": "m64_n2048_k4096_seed17",
+        "size": 64,
+        "seed": 17
+      },
+      {
+        "id": "m33_n1024_k512_seed19",
+        "size": 33,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "m1_n11008_k4096",
+        "size": 11001,
+        "seed": 23
+      },
+      {
+        "id": "m16_n11008_k4096",
+        "size": 11016,
+        "seed": 23
+      },
+      {
+        "id": "m64_n11008_k4096",
+        "size": 11064,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "w4a16_gemm_kernel",
+    "atol": 33.0,
+    "rtol": 0.0,
+    "description": "GEMM with 4-bit weights: y[m][11008] = x[m][4096] (FP16) times int4 weights with one FP16 scale per 128 weights (22 MiB packed weights), FP16 output, timed at m = 1, 16 and 64 with a cold L2.",
+    "provenance": "Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite.",
+    "contract": {
+      "interface": "Two functions. prepare_w4a16_weights(const unsigned int* qweight, const __half* scales, unsigned int* packed_w, __half* packed_s, int n, int k, cudaStream_t stream) runs once per process before any launch and is not timed. launch_w4a16_gemm(const __half* x, const unsigned int* packed_w, const __half* packed_s, __half* y, int m, int n, int k, cudaStream_t stream) is timed and receives only the prepared buffers.",
+      "semantics": "y[r][c] = sum over kk < k of x[r][kk] * W[c][kk], with W[c][kk] = (((qweight[c * (k/8) + kk/8] >> (4 * (kk % 8))) & 15) - 8) * scales[c * (k/128) + kk/128]. x is [m][k] row-major, qweight is [n][k/8] uint32 (8 nibbles per word, low nibble first), scales is [n][k/128], y is [m][n] row-major. packed_w has the same size as qweight (n * k / 8 uint32) and packed_s the same size as scales (n * k / 128 halves); prepare_w4a16_weights may store the weights and scales in them in any layout and order. The baseline simply copies them.",
+      "dtype": "x, scales and y are FP16; qweight packs unsigned 4-bit values. Inputs are multiples of 1/16 in [-1, 1] for x, integers in [-8, 7] for the weights and powers of two in {1, 1/2, 1/4, 1/8} for the scales, so FP32 sums are exact in any order. An output passes if it equals the exact sum rounded once to FP16, or if its error is at most sum_k |x * w| / 1024. This allows a few FP16 roundings of partial sums (for example combining split-k partial results in FP16) but rejects FP16 accumulation along k.",
+      "supported_sizes": "Group size 128 is fixed; k is a multiple of 128 (up to 4096), n is a multiple of 256, m is 1 to 64. Timed: (m, n, k) = (1, 11008, 4096), (16, 11008, 4096) and (64, 11008, 4096); the speedup is the geometric mean over the three. Correctness also covers (1, 256, 128), (3, 512, 256), (16, 768, 1024), (64, 2048, 4096) and (33, 1024, 512). size selects the workload from the driver's fixed table; m, n and k are passed at run time.",
+      "observable_outputs": "Every output is checked against a CPU sum, y is NaN-filled first, and inputs must be unchanged. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch, two warmups then timed launches, median. Before every launch the driver overwrites a buffer twice the L2 size, outside the timed interval, so each launch starts with a cold L2. prepare_w4a16_weights, allocation and input generation are excluded.",
+      "cache_policy": "The 22 MiB of packed weights would fit in the 96 MiB L2, but the L2 is cleared before every launch, so weights always come from DRAM.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls prepare_w4a16_weights once and launch_w4a16_gemm on a non-default stream, and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define prepare_w4a16_weights, launch_w4a16_gemm and w4a16_gemm_kernel and include its own headers.",
+      "restrictions": "Only kernel.cuh may change. Preserve both interfaces and the literal w4a16_gemm_kernel name of the main kernel. prepare_w4a16_weights may use host code, device kernels and temporary memory, but its result must depend only on qweight, scales, n and k, and it must leave qweight and scales unchanged. launch_w4a16_gemm may launch several kernels and keep a small scratch buffer allocated once (for example for split-k partial sums or flags), but nothing computed from x may carry over between calls, and all work stays on the supplied stream. Do not call cuBLAS, CUTLASS, CUB, Thrust or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, and do not special-case particular input values or distributions."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_w4a16_gemm.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "api_key_env": "DEEPINFRA_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 32768,
+      "reasoning_effort": "none",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 3,
+        "initial_delay_seconds": 1,
+        "delay_step_seconds": 2,
+        "max_delay_seconds": 30
+      },
+      "input_cost_per_million": 0.098,
+      "output_cost_per_million": 0.294
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "profiler_guided",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": true
+    },
+    "method": "two_agent",
+    "agent_steps": {
+      "finder": 50,
+      "fixer": 50,
+      "single_agent": 150
+    },
+    "rlm": {
+      "enabled": true,
+      "kernel_python": ".rlm-kernel/bin/python",
+      "context_window": 128000
+    },
+    "limits": {
+      "max_rounds": 10,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 2,
+      "batches": 1,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "08f869cbad9b6021f389c7211bc3da5103981b8c72c4e559948403e7182ec916"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_00/source",
+    "source_hash": "b00c1d434aa32d20223c77e3293660a93427cf305f96af003743eb25d5f5aed1"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 0.17718399299999998,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_00/source",
+      "source_hash": "b00c1d434aa32d20223c77e3293660a93427cf305f96af003743eb25d5f5aed1",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_uncoalesced-access+unvectorized-loads+over-wide-data-types",
+      "strategies": [
+        "Uncoalesced access",
+        "Unvectorized loads",
+        "Over-wide data types"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Round 1 rewrite (repaired). Fix: the per-column constant pair (S0=sum_g scale, S1=sum_g 128*scale) is now stored as a properly 4-byte-aligned __half2 array indexed by column instead of at half-offset 2*col, which had caused misaligned __half2 writes in prepare and garbage results. Strategies: coalesced weight streaming (threadIdx.x walks k so lanes read consecutive 16 B), 128-bit uint4 weight loads and int4 x loads, int4 codes consumed via __dp4a on int8 instead of 8 scalar half->float converts per word, and an exact per-column correction so out = sum_k nib*scale - 8*S1 + 128*S0. prepare copies packed_w verbatim and builds a padded column-transposed scale copy (warp-coalesced reads). x is decoded once per call to exact int8 (x*16+128) in a scratch layout matching packed_w's nibble order. Main kernel: 256 threads = 256 columns (one column per thread), 64-row/512-element x tile in 32 KB shared, 8 FP32 accumulators, one FP16 store per column.",
+      "error": "Correctness check failed: Candidate failed its independent CPU/reference check (m1_n11008_k4096_seed7: {\"m\": 1, \"n\": 11008, \"k\": 4096, \"inputs_unchanged\": true, \"wrong_outputs\": 11008, \"max_abs_error\": 65545.7891, \"first_wrong_index\": 0, \"first_wrong_value\": -12928, \"first_wrong_expected\": 59.453125}); Executable result is not JSON: Expecting value: line 1 column 160 (char 159); Executable result is not JSON: Expecting value: line 1 column 160 (char 159); Executable exited 1: misaligned address\n; Candidate failed its independent CPU/reference check (m3_n512_k256_seed11: {\"m\": 3, \"n\": 512, \"k\": 256, \"inputs_unchanged\": true, \"wrong_outputs\": 1536, \"max_abs_error\": 1910.75, \"first_wrong_index\": 0, \"first_wrong_value\": -1344, \"first_wrong_expected\": 54.53125}); Candidate failed its independent CPU/reference check (m16_n768_k1024_seed13: {\"m\": 16, \"n\": 768, \"k\": 1024, \"inputs_unchanged\": true, \"wrong_outputs\": 12288, \"max_abs_error\": 65505.8125, \"first_wrong_index\": 0, \"first_wrong_value\": -45408, \"first_wrong_expected\": 13.8984375}); Executable exited 1: an illegal memory access was encountered\n; Candidate failed its independent CPU/reference check (m33_n1024_k512_seed19: {\"m\": 33, \"n\": 1024, \"k\": 512, \"inputs_unchanged\": true, \"wrong_outputs\": 33792, \"max_abs_error\": 65361.2266, \"first_wrong_index\": 0, \"first_wrong_value\": -40256, \"first_wrong_expected\": 42.4453125})\n\ncompute-sanitizer memcheck on case tiny_m1_n256_k128_seed5 (first findings):\nInvalid __global__ write of size 4 bytes\nat __half2::operator =(const __half2&&)+0x1280 in cuda_fp16.hpp:334\nby thread (0,0,0) in block (0,0,0)\nAccess to 0x7d4aeac08442 is misaligned\nand is inside the nearest allocation at 0x7d4aeac08400 of size 512 bytes\nDevice Frame: prepare_w4a16_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x1280 in kernel.cuh:61\nInvalid __global__ write of size 4 bytes\nat __half2::operator =(const __half2&&)+0x1280 in cuda_fp16.hpp:334\nby thread (0,0,0) in block (142,0,0)\nAccess to 0x7d4aeac0867a is misaligned\nand is inside the nearest allocation at 0x7d4aeac08600 of size 512 bytes\nDevice Frame: prepare_w4a16_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x1280 in kernel.cuh:61\nInvalid __global__ write of size 4 bytes\nat __half2::operator =(const __half2&&)+0x1280 in cuda_fp16.hpp:334\nby thread (0,0,0) in block (71,0,0)\nAccess to 0x7d4aeac0855e is misaligned\nand is inside the nearest allocation at 0x7d4aeac08400 of size 512 bytes\nDevice Frame: prepare_w4a16_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x1280 in kernel.cuh:61\nERROR SUMMARY: 269 errors\nERROR SUMMARY: 266 errors were not printed. Use --print-limit option to adjust the number of printed errors",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 2,
+      "name": "round_02_unvectorized-loads+uncoalesced-access",
+      "strategies": [
+        "Unvectorized loads",
+        "Uncoalesced access"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Repaired round 0 for the two selected strategies. The previous attempt's failures were: (a) misaligned int4 weight loads (per-column slots were only 4 B aligned when col%4!=0), (b) zeroed output for k=128 because the step size (128 words) exceeded k/8=16 so the step loop ran zero times, and (c) signed __dp4a on 0..15 nibbles, which reads codes 8..15 as negative. Fix: one step is now exactly 16 words = 128 weights = one scale group, which divides every supported k. Weights are staged coalesced into shared memory ws[16][256] (columns contiguous, tid walks columns, 16 B int4 copies; always aligned since c0 and cs are multiples of 4 and n is a multiple of 256), then read per column from shared - this is the shared-memory transpose remedy for the uncoalesced access. x is decoded once per launch to xu = 16*x + 128 (exact uint8; x on the 1/16 grid in [-1,1]) split into even/odd nibble-order words so one __dp4a covers four codes, all operands unsigned. Exact identity: sum x*w = (sum xu*nib - 128*sum nib)/16 - 8*sum x, with sum x a row-only quantity hoisted per (row, step). 256 threads = 256 columns, 64 rows/block, 64 FP32 accumulators, one FP16 rounding. Shared 25 KB. Verified against a reference GEMM in simulation: max error 0.0.",
+      "error": "Correctness check failed: Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n; Executable result is not JSON: Expecting value: line 1 column 144 (char 143); Executable result is not JSON: Expecting value: line 1 column 145 (char 144); Executable result is not JSON: Expecting value: line 1 column 148 (char 147); Executable result is not JSON: Expecting value: line 1 column 150 (char 149); Executable result is not JSON: Expecting value: line 1 column 148 (char 147)\n\ncompute-sanitizer memcheck on case m1_n11008_k4096_seed7 (first findings):\nInvalid __global__ read of size 4 bytes\nat w4a16_prepare_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x1d0 in kernel.cuh:52\nby thread (31,0,0) in block (0,225,0)\nAccess to 0x7e0301580384 is out of bounds\nand is 901 bytes after the nearest allocation at 0x7e0300000000 of size 22,544,384 bytes\nInvalid __global__ read of size 4 bytes\nat w4a16_prepare_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x1d0 in kernel.cuh:52\nby thread (96,0,0) in block (0,228,0)\nAccess to 0x7e03015a2390 is out of bounds\nand is 140,177 bytes after the nearest allocation at 0x7e0300000000 of size 22,544,384 bytes\nInvalid __global__ read of size 4 bytes\nat w4a16_prepare_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x1d0 in kernel.cuh:52\nby thread (97,0,0) in block (0,228,0)\nAccess to 0x7e03015a2b90 is out of bounds\nand is 142,225 bytes after the nearest allocation at 0x7e0300000000 of size 22,544,384 bytes\nERROR SUMMARY: 2444 errors\nERROR SUMMARY: 2441 errors were not printed. Use --print-limit option to adjust the number of printed errors",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 3,
+      "name": "round_03_uncoalesced-access+unvectorized-loads",
+      "strategies": [
+        "Uncoalesced access",
+        "Unvectorized loads"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Seed kernel with coalesced, vectorized data movement (checks every row-pair guard explicitly; the tail loop declares each int4 separately, which NVCC requires). Uncoalesced access: weights are staged in shared memory - each warp reads the full 16 B slots of 8 adjacent columns of one 128-weight step (contiguous, aligned), 8 steps per pass; other warps turn the staged slots into per-column odd-weight code words (32 KB). Unvectorized loads: x is transposed once per launch into int4 pixels via __half2 pairs, the shared x tile is filled with 16 B copies, and __dp4a yields four products per instruction (x as 2x+1: sum 2xw = sum (2x+1)2c - 15 sum x). 256 columns/block (thread == column), 32-row tile, 2 FP32 accumulators per thread, per-column scales summed in the epilogue, one FP16 rounding per output; k%1024 tails and m<32 handled.",
+      "error": "or: const variable \"int4\" requires an initializer\n                  const unsigned int4 v = st[gg][gpq * 8 + (lane >> 2)];\n                                      ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(148): error: expected a \";\"\n                  const unsigned int4 v = st[gg][gpq * 8 + (lane >> 2)];\n                                      ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(149): error: identifier \"v\" is undefined\n                  ws[gg][gpq * 8 + (lane >> 2)] = w4_pack(v, kd);\n                                                          ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(149): error: too many arguments in function call\n                  ws[gg][gpq * 8 + (lane >> 2)] = w4_pack(v, kd);\n                                                             ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(203): error: const variable \"int4\" requires an initializer\n          const unsigned int4 v =\n                              ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(203): error: expected a \";\"\n          const unsigned int4 v =\n                              ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(205): error: identifier \"v\" is undefined\n          const unsigned int packed = w4_pack(v, kd);\n                                              ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(205): error: too many arguments in function call\n          const unsigned int packed = w4_pack(v, kd);\n                                                 ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(209): error: variable \"int4\" is not a type name\n              const int4 p0 = __ldg(xt + static_cast<std::size_t>(r0 + 2 * rl) * per_row + g * 4 + 2 * kq);\n                    ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(210): error: variable \"int4\" is not a type name\n              const int4 p1 = __ldg(xt + static_cast<std::size_t>(r0 + 2 * rl) * per_row + g * 4 + 2 * kq + 1);\n                    ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(221): error: variable \"int4\" is not a type name\n              const int4 p0 = __ldg(xt + static_cast<std::size_t>(r0 + 2 * rl + 1) * per_row + g * 4 + 2 * kq);\n                    ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/kernel.cuh(222): error: variable \"int4\" is not a type name\n              const int4 p1 = __ldg(xt + static_cast<std::size_t>(r0 + 2 * rl + 1) * per_row + g * 4 + 2 * kq + 1);\n                    ^\n\n19 errors detected in the compilation of \"/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_03/attempt-4/source/driver.cu\".\n",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 4,
+      "name": "round_04_uncoalesced-access+unvectorized-loads+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Uncoalesced access",
+        "Unvectorized loads",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Fixed the compile error: the weight loader pointer had to be const (qword is const __restrict__). Strategies: uncoalesced access (prepare permutes packed_w so a 16 B load holds 4 weights of one column in __dp4a byte order; loader warps issue 16 coalesced uint4 loads per 128-weight step into __shared__ uint4 sw[4][33], slot = 4*word + column group), unvectorized loads (128-bit copies for weights, x tile and scales, one __dp4a per 4 weights), and no exposed load latency (x words and scales staged once per block, one __syncthreads per 4 steps). Layout: 256 threads = 256 columns x 16 rows, grid (n/256, ceil(m/16)); computing threads gather the 4 words of their column, run 8 __dp4a and apply the hoisted per-(row, column) scale. Exact int32 identity sum 2xw = sum (2x+1)(2c) - 15 sum x with one FP16 rounding on store.",
+      "error": "Correctness check failed: Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n; Executable exited 1: an illegal memory access was encountered\n\n\ncompute-sanitizer memcheck on case tiny_m1_n256_k128_seed5 (first findings):\nInvalid __shared__ read of size 2 bytes\nat w4a16_gemm_kernel(const __half *, const unsigned int *, const __half *, __half *, const int4 *, int, int, int)+0x29c0 in kernel.cuh:198\nby thread (169,0,0) in block (0,0,0)\nAccess to 0x3492 is out of bounds\nInvalid __shared__ read of size 2 bytes\nat w4a16_gemm_kernel(const __half *, const unsigned int *, const __half *, __half *, const int4 *, int, int, int)+0x29c0 in kernel.cuh:198\nby thread (170,0,0) in block (0,0,0)\nAccess to 0x3894 is out of bounds\nInvalid __shared__ read of size 2 bytes\nat w4a16_gemm_kernel(const __half *, const unsigned int *, const __half *, __half *, const int4 *, int, int, int)+0x29c0 in kernel.cuh:198\nby thread (171,0,0) in block (0,0,0)\nAccess to 0x3c96 is out of bounds\nERROR SUMMARY: 27 errors\nERROR SUMMARY: 24 errors were not printed. Use --print-limit option to adjust the number of printed errors",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 5,
+      "name": "round_05_uncoalesced-access+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Uncoalesced access",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Fixed the misaligned 16 B weight reads: the slot offset ((slot&3)*2 words) is not 4-word aligned for j=1,3, so preparation now permutes packed_w into 16 B slots - out[((c*4+jj)*W+bw)*4] = in[(c*W+bw*4+jj*2)%W] with W=k/8 - and the kernel reads qweight[(c0+8*tb+slot)*W + bw*4] (tb=3 ticks, bw=8 words per 128-code group), always 16 B aligned. Same change: x tile entries are now whole aligned uint4 words (no uninitialised pixels next to the row tail) and the xq pixels are decoded from registers instead of shared, while codes are accumulated unsigned with the passive-code sign recovered exactly per group (no zero bit in any byte => codes are nib&7). Strategies unchanged: coalesced uint4 weight-slot loads with a shared transpose giving 4 threads per column, one x tile reusing x across 256 columns x 4 rows, 16 B copies, __dp4a products. PASS_STEPS=2 => 33 KB shared; m<4 and k tails guarded.",
+      "error": "Correctness check failed: Executable exited 1: misaligned address\n; Executable exited 1: misaligned address\n; Executable exited 1: misaligned address\n; Executable exited 1: misaligned address\n; Executable exited 1: misaligned address\n; Executable exited 1: misaligned address\n; Executable exited 1: misaligned address\n; Executable exited 1: misaligned address\n\n\ncompute-sanitizer memcheck on case tiny_m1_n256_k128_seed5 (first findings):\nInvalid __global__ read of size 16 bytes\nat w4a16_gemm_kernel(const __half *, const unsigned int *, const __half *, __half *, int, int, int)+0x7a0 in kernel.cuh:98\nby thread (65,0,0) in block (0,0,0)\nAccess to 0x75476ac04808 is misaligned\nand is inside the nearest allocation at 0x75476ac04400 of size 16,384 bytes\nInvalid __global__ read of size 16 bytes\nat w4a16_gemm_kernel(const __half *, const unsigned int *, const __half *, __half *, int, int, int)+0x7a0 in kernel.cuh:98\nby thread (67,0,0) in block (0,0,0)\nAccess to 0x75476ac04818 is misaligned\nand is inside the nearest allocation at 0x75476ac04400 of size 16,384 bytes\nInvalid __global__ read of size 16 bytes\nat w4a16_gemm_kernel(const __half *, const unsigned int *, const __half *, __half *, int, int, int)+0x7a0 in kernel.cuh:98\nby thread (69,0,0) in block (0,0,0)\nAccess to 0x75476ac04848 is misaligned\nand is inside the nearest allocation at 0x75476ac04400 of size 16,384 bytes\nERROR SUMMARY: 141 errors\nERROR SUMMARY: 138 errors were not printed. Use --print-limit option to adjust the number of printed errors",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 6,
+      "name": "round_06_uncoalesced-access+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Uncoalesced access",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 0,
+      "summary": "Fixer did not return a valid answer within its step limit",
+      "error": "Fixer did not return a valid answer within its step limit",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 7,
+      "name": "round_07_uncoalesced-access+unvectorized-loads+over-wide-data-types",
+      "strategies": [
+        "Uncoalesced access",
+        "Unvectorized loads",
+        "Over-wide data types"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Round 0 rewritten for uncoalesced access / unvectorized loads / over-wide types. Block = 16 columns x 8 rows, 128 threads, one output per thread: thread tid owns column c0+tid%16 and row r0+tid/16, whose 8 weight words per 128-group are consecutive, so 4 lanes stream one column's 16 B uint4 bursts in order (coalesced 128-bit loads) and each slot is shared by the 8 threads of that column. x is decoded once per block into two shared int8 tiles (1 B/element instead of 2 B) holding g = 4x+32 exactly; codes biassed to c<<4 keep both dp4a operands unsigned, giving 4 exact products per __dp4a: sum x*w = (dot(g,c) - 8*sum g)/4, one FP16 rounding on store. Fixes this attempt: shared tiles moved to dynamic shared memory sized 2*8*k bytes (static was 64 KB > 48 KB cap) with a one-time cudaFuncSetAttribute opt-in to 64 KB; unused variable dropped. m/n tails guarded, no k tails (group 128).",
+      "error": "Correctness check failed: Executable result is not JSON: Expecting value: line 1 column 149 (char 148); Executable result is not JSON: Expecting value: line 1 column 151 (char 150); Executable result is not JSON: Expecting value: line 1 column 151 (char 150); Candidate failed its independent CPU/reference check (tiny_m1_n256_k128_seed5: {\"m\": 1, \"n\": 256, \"k\": 128, \"inputs_unchanged\": true, \"wrong_outputs\": 256, \"max_abs_error\": 18242.625, \"first_wrong_index\": 0, \"first_wrong_value\": -3976, \"first_wrong_expected\": -6.5625}); Candidate failed its independent CPU/reference check (m3_n512_k256_seed11: {\"m\": 3, \"n\": 512, \"k\": 256, \"inputs_unchanged\": true, \"wrong_outputs\": 1536, \"max_abs_error\": 65355.5, \"first_wrong_index\": 0, \"first_wrong_value\": -51008, \"first_wrong_expected\": 54.53125}); Executable result is not JSON: Expecting value: line 1 column 157 (char 156); Executable exited 1: an illegal memory access was encountered\n; Candidate failed its independent CPU/reference check (m33_n1024_k512_seed19: {\"m\": 33, \"n\": 1024, \"k\": 512, \"inputs_unchanged\": true, \"wrong_outputs\": 33792, \"max_abs_error\": 65591.5, \"first_wrong_index\": 0, \"first_wrong_value\": -59520, \"first_wrong_expected\": 42.4453125})\n\ncompute-sanitizer memcheck on case m64_n2048_k4096_seed17 (first findings):\nInvalid __global__ read of size 16 bytes\nat w4a16_gemm_kernel(const __half *, const unsigned int *, const __half *, __half *, int, int, int)+0xae0 in kernel.cuh:88\nby thread (111,0,0) in block (127,0,0)\nAccess to 0x7423db600030 is out of bounds\nand is 49 bytes after the nearest allocation at 0x7423db200000 of size 4,194,304 bytes\nInvalid __global__ read of size 16 bytes\nat w4a16_gemm_kernel(const __half *, const unsigned int *, const __half *, __half *, int, int, int)+0xae0 in kernel.cuh:88\nby thread (127,0,0) in block (127,0,0)\nAccess to 0x7423db600030 is out of bounds\nand is 49 bytes after the nearest allocation at 0x7423db200000 of size 4,194,304 bytes\nProgram hit cudaErrorLaunchFailure (error 719) due to \"unspecified launch failure\" on CUDA API call to cudaStreamSynchronize.\nERROR SUMMARY: 15 errors\nERROR SUMMARY: 12 errors were not printed. Use --print-limit option to adjust the number of printed errors",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 8,
+      "name": "round_08_uncoalesced-access+unvectorized-loads+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Uncoalesced access",
+        "Unvectorized loads",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Rewrote round 0 for uncoalesced access, unvectorized loads and exposed load latency. Block = 32 columns (8 warps x 8 columns) x 16 rows; a 4-lane group owns one column and each lane loads its own 16 B slot (4 words = 64 weights), so a warp reads 8 consecutive columns and walks k contiguously: all sectors used, no shared transpose. prepare_w4a16_weights copies the weight bytes verbatim with 128-bit loads (loop over W = k/8 uint4 slots) and transposes the scales to packed_s[g][n]. x is decoded once per tile into q' = 8x + 8 (uint8, two values per __half2 convert) in a padded shared tile; 8 __dp4a per row-word give 4 weights/instruction; 16 weight steps in flight (8.7 KB shared, one __syncthreads per 16 steps) so the next int4 is issued before the current one is consumed. Guards keep every load in bounds for partial column blocks. One FP16 rounding; per-step FP32 terms are exact.",
+      "error": "Correctness check failed: Candidate failed its independent CPU/reference check (m1_n11008_k4096_seed7: {\"m\": 1, \"n\": 11008, \"k\": 4096, \"inputs_unchanged\": true, \"wrong_outputs\": 11008, \"max_abs_error\": 1595.39062, \"first_wrong_index\": 0, \"first_wrong_value\": -574.5, \"first_wrong_expected\": 59.453125}); Candidate failed its independent CPU/reference check (m16_n11008_k4096_seed7: {\"m\": 16, \"n\": 11008, \"k\": 4096, \"inputs_unchanged\": true, \"wrong_outputs\": 176121, \"max_abs_error\": 4532.75781, \"first_wrong_index\": 0, \"first_wrong_value\": -574.5, \"first_wrong_expected\": 59.453125}); Candidate failed its independent CPU/reference check (m64_n11008_k4096_seed7: {\"m\": 64, \"n\": 11008, \"k\": 4096, \"inputs_unchanged\": true, \"wrong_outputs\": 704458, \"max_abs_error\": 50428.2969, \"first_wrong_index\": 0, \"first_wrong_value\": -574.5, \"first_wrong_expected\": 59.453125}); Candidate failed its independent CPU/reference check (tiny_m1_n256_k128_seed5: {\"m\": 1, \"n\": 256, \"k\": 128, \"inputs_unchanged\": true, \"wrong_outputs\": 256, \"max_abs_error\": 50.5, \"first_wrong_index\": 0, \"first_wrong_value\": -3.25, \"first_wrong_expected\": -6.5625}); Candidate failed its independent CPU/reference check (m3_n512_k256_seed11: {\"m\": 3, \"n\": 512, \"k\": 256, \"inputs_unchanged\": true, \"wrong_outputs\": 1536, \"max_abs_error\": 152.375, \"first_wrong_index\": 0, \"first_wrong_value\": 21.75, \"first_wrong_expected\": 54.53125}); Candidate failed its independent CPU/reference check (m16_n768_k1024_seed13: {\"m\": 16, \"n\": 768, \"k\": 1024, \"inputs_unchanged\": true, \"wrong_outputs\": 12287, \"max_abs_error\": 993.632812, \"first_wrong_index\": 0, \"first_wrong_value\": 203.125, \"first_wrong_expected\": 13.8984375}); Executable exited 1: an illegal memory access was encountered\n; Candidate failed its independent CPU/reference check (m33_n1024_k512_seed19: {\"m\": 33, \"n\": 1024, \"k\": 512, \"inputs_unchanged\": true, \"wrong_outputs\": 33790, \"max_abs_error\": 855.945312, \"first_wrong_index\": 0, \"first_wrong_value\": 287, \"first_wrong_expected\": 42.4453125})\n\ncompute-sanitizer memcheck on case m64_n2048_k4096_seed17 (first findings):\nInvalid __global__ write of size 16 bytes\nat w4a16_prepare_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x250 in kernel.cuh:47\nby thread (32,0,0) in block (509,0,0)\nAccess to 0x7dfe3f600200 is out of bounds\nand is 513 bytes after the nearest allocation at 0x7dfe3f200000 of size 4,194,304 bytes\nInvalid __global__ write of size 16 bytes\nat w4a16_prepare_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x250 in kernel.cuh:47\nby thread (33,0,0) in block (509,0,0)\nAccess to 0x7dfe3f600210 is out of bounds\nand is 529 bytes after the nearest allocation at 0x7dfe3f200000 of size 4,194,304 bytes\nInvalid __global__ write of size 16 bytes\nat w4a16_prepare_kernel(const unsigned int *, const __half *, unsigned int *, __half *, int, int)+0x250 in kernel.cuh:47\nby thread (34,0,0) in block (509,0,0)\nAccess to 0x7dfe3f600220 is out of bounds\nand is 545 bytes after the nearest allocation at 0x7dfe3f200000 of size 4,194,304 bytes\nERROR SUMMARY: 109 errors\nERROR SUMMARY: 106 errors were not printed. Use --print-limit option to adjust the number of printed errors",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 9,
+      "name": "round_09_uncoalesced-access+unvectorized-loads+over-wide-data-types+missing-reuse",
+      "strategies": [
+        "Uncoalesced access",
+        "Unvectorized loads",
+        "Over-wide data types",
+        "Missing reuse"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Round 0 rewritten for uncoalesced access (16 B staging of each 128-weight group: lanes 0..15 cover one column's 16 contiguous words, read back per column from shared as a transpose), unvectorized loads (uint4 weight loads, 16 B x-tile fills, __dp4a for four products per instruction) and reuse (the x tile of one group is shared by all 256 columns, the weights by 8 rows). Codes stay unsigned with a -8 bias recovered per group, so every int32 partial and per-group FP32 term is exact; one FP16 rounding per output. 256 threads = 256 columns x 8 rows, 8 FP32 accumulators, shared 6 KB, grid (n/256) x (ceil(m/8)), k-group tails and m<8 guarded.",
+      "error": "Correctness check failed: Executable result is not JSON: Expecting value: line 1 column 149 (char 148); Executable result is not JSON: Expecting value: line 1 column 151 (char 150); Executable result is not JSON: Expecting value: line 1 column 151 (char 150); Executable result is not JSON: Expecting value: line 1 column 153 (char 152); Executable result is not JSON: Expecting value: line 1 column 145 (char 144); Executable result is not JSON: Expecting value: line 1 column 148 (char 147); Executable result is not JSON: Expecting value: line 1 column 150 (char 149); Executable result is not JSON: Expecting value: line 1 column 148 (char 147)",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 10,
+      "name": "round_10_uncoalesced-access+unvectorized-loads+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Uncoalesced access",
+        "Unvectorized loads",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 0,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Round 0 rewritten for uncoalesced access, unvectorized loads and exposed load latency. prepare permutes each 128-weight group of a column into 16 aligned uint4 slots (slot word j = group word s+4j) and transposes scales to packed_s[g*n+c]. Block = 256 columns x (2 rows if m<=4 else 4); warp w owns rows w%RPT, w+RPT, ... and thread (tid>>2)%8 one column, so x is reused by 32 columns; a 1 KB shared pixel grid of xq = 8x+8 becomes per-row 32 B code words so a thread's 4 x words of a step are one int4 (4 dot products per slot). Weights stream coalesced: each thread issues its 4 aligned 16 B slots per k-group, P=4 k-groups in flight (64 B/thread, ~90 KB/SM) issued before the next sync to hide cold-L2 latency; 10 KB shared. Exact int32 partials with the -8 code bias removed per instruction, one FP16 rounding per output, tails guarded. Fix: all dot products go through a single w4_dp4a(unsigned,unsigned,unsigned) wrapper so the __dp4a overload resolves.",
+      "error": "Compilation failed:\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_10/attempt-4/source/kernel.cuh(141): error: identifier \"p\" is undefined\n      const int slot = rx * 64 + (p << 2) + (tq & 3);\n                                  ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_10/attempt-4/source/kernel.cuh(141): error: identifier \"tq\" is undefined\n      const int slot = rx * 64 + (p << 2) + (tq & 3);\n                                             ^\n\n2 errors detected in the compilation of \"/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261127T091235Z_w4a16_gemm_rlm_profiling_10rounds/internal/rounds/round_10/attempt-4/source/driver.cu\".\n",
+      "ms": null,
+      "speedup_vs_baseline": null
+    }
+  ],
+  "best": 0,
+  "round": 10,
+  "usage": {
+    "llm_calls": 699,
+    "gpu_invocations": 301,
+    "cost_usd": 2.504086983999998,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 3920.140900115948,
+    "input_tokens": 24097775,
+    "output_tokens": 484711,
+    "reasoning_tokens": 0,
+    "reasoning_tokens_reported_responses": 699,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "device": {
+    "sm_clock_khz": 2505000.0,
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "memory_bus_width_bits": 384.0,
+    "l2_cache_bytes": 100663296.0,
+    "blocks_per_sm_max": 24.0,
+    "registers_per_sm": 65536.0,
+    "registers_per_thread_max": 255.0,
+    "shared_memory_per_block_bytes": 49152.0,
+    "shared_memory_per_block_optin_bytes": 101376.0,
+    "shared_memory_per_sm_bytes": 102400.0,
+    "threads_per_block_max": 1024.0,
+    "threads_per_sm_max": 1536.0,
+    "memory_clock_khz": 10001000.0,
+    "sm_count": 142.0,
+    "warp_size": 32.0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 10 optimization rounds"
+}

@@ -1,0 +1,12 @@
+I'll build on round 0 (the only round, and correct).
+
+Reasoning from the source and shape math (source-only run, no profiles):
+- The workload is weight-streaming bound: 21.5 MiB of packed weights, ideal time at the RTX 6000 Ada's ~960 GB/s is ≈0.023 ms, but the baseline spends 0.187 ms — only ~120 GB/s. The 22 MiB weights fit in the 96 MB L2, so a good kernel should get close to L2-write DRAM traffic plus near-L2-read of weights.
+- Baseline defects: each thread walks one output column with scalar 32-bit weight loads and scalar `__half` x loads (unvectorized), and the innermost loop does shifts, int→float, and a half2float per single multiply, so every load is latency-exposed. There is no reuse of `x` at all across threads that read the same row.
+- Plan for Fixer: 16 B vectorized loads (`int4` = 32 nibbles, `uint4` = 8 halfs of x), tile over `n` so each block covers many columns × all `m` rows, convert the nibbles to FP16 (`__hsub2` by 8, multiply by the group scale) and dot them against a block-shared/BF16-cast copy of x with `__hfma2`/`__hfma` so per-group partial sums are accumulated in FP32 and rounded once. That removes the unvectorized traffic and gives each block reuse of the x rows across its column tile.
+
+```json
+{"base_round": 0, "strategies": ["Unvectorized loads", "Missing reuse"]}
+```
+
+Written to `answer.json`: base round 0, strategies *Unvectorized loads* (primary) then *Missing reuse*.

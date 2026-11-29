@@ -1,0 +1,1 @@
+Same tile-level dedup kernel as the fastest round, with the tile doubled to 4096 rows per block (256 threads). Run-start positions are stored as uint16 to keep static shared memory around 44 KB. The larger tile merges more duplicate indices (the Zipf tail collapses further), reducing global atomics and hot-row contention; the cost is a longer bitonic sort per block.

@@ -18,10 +18,11 @@ Each round folder holds exactly: kernel/, profile/, summary.md, results.json.
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 import re
 
-from .agents import RUNNER_VERSION, build_agent, create_model, run_agent
+from .agents import RUNNER_VERSION, _prompt, build_agent, create_model, run_agent
 from . import context as messages
 from .artifacts import ArtifactStore, round_name, source_hash, write_json
 from .budget import Budget, BudgetExceeded
@@ -35,6 +36,11 @@ from .tools import RoundTools, agent_profile
 MAX_KERNEL_CHARS = 200_000
 ERROR_CHARS = 4000
 HELDOUT_SEED_OFFSET = 100003
+
+
+def rlm_enabled(config: dict) -> bool:
+    """The agents run as RLM agents (memopt.rlm); needs the optional RLM_Agent_Core dependencies."""
+    return bool((config.get("rlm") or {}).get("enabled"))
 
 
 def _attach(store, state):
@@ -144,7 +150,8 @@ def _accept(store, state, harness, number, strategies, base, attempts, code, sum
     performance = measure(harness, state["rounds"][0]["binary"], result["binary"], spec, config,
                           store.work_dir(number) / "timings.json")
     extra = {}
-    if config["mode"] == "profiler_guided":
+    # RLM Finder profiles rounds on demand with profile_kernel instead.
+    if config["mode"] == "profiler_guided" and not rlm_enabled(config):
         try:
             Profiler(harness, spec, config).collect(result["binary"], result["source_hash"], store.round_dir(name) / "profile")
         except KernelNotProfiled as exc:
@@ -204,6 +211,7 @@ def baseline(spec: dict | None, config: dict | None, output: Path, resume=False)
         first = spec["performance_cases"][0]["id"]
         samples = sorted(timings[first]["samples_ms"])
         ms = samples[len(samples) // 2] if len(samples) % 2 else sum(samples[len(samples) // 2 - 1:len(samples) // 2 + 1]) / 2
+        spread = {"min_ms": samples[0], "max_ms": samples[-1]}
         if config["mode"] == "profiler_guided":
             profile = Profiler(harness, spec, config).collect(built["binary"], original["source_hash"],
                 store.round_dir(name) / "profile", context=config["profiling"].get("collect_systems", True))
@@ -214,7 +222,7 @@ def baseline(spec: dict | None, config: dict | None, output: Path, resume=False)
         state["rounds"], state["best"], state["round"] = [], 0, 0
         _publish(store, state, entry, (source / spec["editable_paths"][0]).read_text(),
                  _correctness({"build": "passed", "cases": "passed", "heldout": None, "sanitizer": sanitized["status"]}),
-                 {"case": first, "ms": ms, "baseline_ms": ms, "speedup_vs_baseline": 1.0})
+                 {"case": first, "ms": ms, **spread, "baseline_ms": ms, "speedup_vs_baseline": 1.0})
         state.update(status="baseline_complete", baseline_ready=True, reason="Original validated and measured")
     except Exception as exc:
         state.update(status="failed", reason=str(exc))
@@ -240,67 +248,89 @@ def _round(store, state, model, guidance, harness, budget, environment):
     def failed(strategies, base, summary, error, code=None, attempts=0, correctness=None):
         _reject(store, state, number, strategies, base, summary, error, code, attempts, correctness)
 
-    # 1. Finder: which round to build on and which strategies to apply.
-    def finder_check(answer, *_):
-        if not isinstance(answer, dict) or set(answer) != {"base_round", "strategies"}:
-            raise ValueError('Return a JSON object with exactly the keys "base_round" and "strategies"')
-        if type(answer["base_round"]) is not int or answer["base_round"] not in correct_rounds:
-            raise ValueError(f"base_round must be the number of a correct round: {correct_rounds}")
-        guidance.selection(answer["strategies"])
-        return True
+    # RLM agents: one persistent sandboxed kernel each, closed when the round ends.
+    with ExitStack() as cleanup:
+        finder_rlm = fixer_rlm = None
+        if rlm_enabled(config):
+            from . import rlm
+            finder_rlm, fixer_rlm = rlm.agents(store, state, model, guidance, harness, tools, work, number, profiled,
+                                               correct_rounds, lambda role, name: _prompt(role, name, prompt_root))
+            cleanup.callback(finder_rlm.close)
+            cleanup.callback(fixer_rlm.close)
 
-    budget.model_context = {"round": number, "agent": "finder"}
-    finder = build_agent("finder", model, tools.for_role("finder", profiled), finder_check, config,
-                         prompt_root=prompt_root, guidance=guidance)
-    found = run_agent(finder, "finder", messages.finder_message(state, environment, device),
-                      prompt_root=prompt_root, on_trace=lambda trace: write_json(work / "finder_trace.json", trace))
-    if found["state"] != "success":
-        error = "Finder did not return a valid selection within its step limit"
-        return failed([], None, error, error)
-    base, strategies = found["output"]["base_round"], found["output"]["strategies"]
-    base_entry = next(entry for entry in state["rounds"] if entry["round"] == base)
-    previous = {"code": (Path(base_entry["source_dir"]) / spec["editable_paths"][0]).read_text()}
+        # 1. Finder: which round to build on and which strategies to apply.
+        def finder_check(answer, *_):
+            if not isinstance(answer, dict) or set(answer) != {"base_round", "strategies"}:
+                raise ValueError('Return a JSON object with exactly the keys "base_round" and "strategies"')
+            if type(answer["base_round"]) is not int or answer["base_round"] not in correct_rounds:
+                raise ValueError(f"base_round must be the number of a correct round: {correct_rounds}")
+            guidance.selection(answer["strategies"])
+            return True
 
-    # 2. Fixer: the whole kernel plus a summary, repaired until it passes or repairs run out.
-    def fixer_check(answer, *_):
-        if not isinstance(answer, dict) or set(answer) != {"kernel", "summary"}:
-            raise ValueError('Return a JSON object with exactly the keys "kernel" and "summary"')
-        for key in ("kernel", "summary"):
-            if not isinstance(answer[key], str) or not answer[key].strip():
-                raise ValueError(f'"{key}" must be a nonempty string')
-        if len(answer["kernel"]) > MAX_KERNEL_CHARS:
-            raise ValueError(f'"kernel" is longer than {MAX_KERNEL_CHARS} characters')
-        if answer["kernel"].strip() == previous["code"].strip():
-            raise ValueError("The kernel is identical to the code you were asked to change; change it")
-        return True
+        budget.model_context = {"round": number, "agent": "finder"}
+        task = messages.finder_message(state, environment, device)
+        if finder_rlm is not None:
+            found = finder_rlm.ask(_prompt("finder", "input_rlm.md", prompt_root).rstrip() + "\n\n" + task, finder_check)
+            finder_rlm.close()
+        else:
+            finder = build_agent("finder", model, tools.for_role("finder", profiled), finder_check, config,
+                                 prompt_root=prompt_root, guidance=guidance)
+            found = run_agent(finder, "finder", task, prompt_root=prompt_root,
+                              on_trace=lambda trace: write_json(work / "finder_trace.json", trace))
+        if found["state"] != "success":
+            error = "Finder did not return a valid selection within its step limit"
+            return failed([], None, error, error)
+        base, strategies = found["output"]["base_round"], found["output"]["strategies"]
+        base_entry = next(entry for entry in state["rounds"] if entry["round"] == base)
+        previous = {"code": (Path(base_entry["source_dir"]) / spec["editable_paths"][0]).read_text()}
 
-    budget.model_context = {"round": number, "agent": "fixer"}
-    fixer = build_agent("fixer", model, tools.for_role("fixer", profiled), fixer_check, config,
-                        prompt_root=prompt_root, guidance=guidance)
-    save = lambda trace: write_json(work / "fixer_trace.json", trace)
-    trace = run_agent(fixer, "fixer", messages.fixer_message(state, environment, device, base, strategies),
-                      prompt_root=prompt_root, on_trace=save)
-    max_repairs = config["limits"]["max_repairs"]
-    answer, result, attempt = None, None, 0
-    while trace["state"] == "success":
-        answer, attempt = trace["output"], attempt + 1
-        result = _check(store, harness, state, number, attempt, answer["kernel"])
-        previous["code"] = answer["kernel"]
-        if result["correct"] or attempt > max_repairs:
-            break
-        trace = run_agent(fixer, "fixer", messages.repair_message(result["correctness"]["error"], attempt, max_repairs - attempt),
-                          repair=True, prompt_root=prompt_root, on_trace=save)
-    if answer is None:
-        error = "Fixer did not return a valid answer within its step limit"
-        return failed(strategies, base, error, error)
-    if not result["correct"]:
-        error = result["correctness"]["error"]
-        if trace["state"] != "success":
-            error += "\n(Fixer did not return a repair within its step limit.)"
-        return failed(strategies, base, answer["summary"], error, answer["kernel"], attempt, result["correctness"])
+        # 2. Fixer: the whole kernel plus a summary, repaired until it passes or repairs run out.
+        def fixer_check(answer, *_):
+            if not isinstance(answer, dict) or set(answer) != {"kernel", "summary"}:
+                raise ValueError('Return a JSON object with exactly the keys "kernel" and "summary"')
+            for key in ("kernel", "summary"):
+                if not isinstance(answer[key], str) or not answer[key].strip():
+                    raise ValueError(f'"{key}" must be a nonempty string')
+            if len(answer["kernel"]) > MAX_KERNEL_CHARS:
+                raise ValueError(f'"kernel" is longer than {MAX_KERNEL_CHARS} characters')
+            if answer["kernel"].strip() == previous["code"].strip():
+                raise ValueError("The kernel is identical to the code you were asked to change; change it")
+            return True
 
-    # 3. Correct: time against round 0 and profile.
-    _accept(store, state, harness, number, strategies, base, attempt, answer["kernel"], answer["summary"], result)
+        budget.model_context = {"round": number, "agent": "fixer"}
+        if fixer_rlm is not None:
+            def ask_fixer(message, repair=False):
+                task = _prompt("fixer", "repair_input_rlm.md" if repair else "input_rlm.md", prompt_root)
+                return fixer_rlm.ask(task.rstrip() + "\n\n" + message, fixer_check, repair=repair)
+        else:
+            fixer = build_agent("fixer", model, tools.for_role("fixer", profiled), fixer_check, config,
+                                prompt_root=prompt_root, guidance=guidance)
+            save = lambda trace: write_json(work / "fixer_trace.json", trace)
+
+            def ask_fixer(message, repair=False):
+                return run_agent(fixer, "fixer", message, repair=repair, prompt_root=prompt_root, on_trace=save)
+        trace = ask_fixer(messages.fixer_message(state, environment, device, base, strategies))
+        max_repairs = config["limits"]["max_repairs"]
+        answer, result, attempt = None, None, 0
+        while trace["state"] == "success":
+            answer, attempt = trace["output"], attempt + 1
+            result = _check(store, harness, state, number, attempt, answer["kernel"])
+            previous["code"] = answer["kernel"]
+            if result["correct"] or attempt > max_repairs:
+                break
+            trace = ask_fixer(messages.repair_message(result["correctness"]["error"], attempt, max_repairs - attempt),
+                              repair=True)
+        if answer is None:
+            error = "Fixer did not return a valid answer within its step limit"
+            return failed(strategies, base, error, error)
+        if not result["correct"]:
+            error = result["correctness"]["error"]
+            if trace["state"] != "success":
+                error += "\n(Fixer did not return a repair within its step limit.)"
+            return failed(strategies, base, answer["summary"], error, answer["kernel"], attempt, result["correctness"])
+
+        # 3. Correct: time against round 0 and profile.
+        _accept(store, state, harness, number, strategies, base, attempt, answer["kernel"], answer["summary"], result)
 
 
 def _failed_stage(correctness: dict) -> str | None:
@@ -377,7 +407,9 @@ class _SingleAgentSession:
             reply = {"result": "correct", "round": number, "name": entry["name"], "ms": entry["ms"],
                      "speedup_vs_baseline": entry["speedup_vs_baseline"],
                      "fastest_round": {"round": best["round"], "speedup_vs_baseline": best["speedup_vs_baseline"]}}
-            if self.config["mode"] == "profiler_guided":
+            if self.config["mode"] == "profiler_guided" and rlm_enabled(self.config):
+                reply["profile"] = f"Not profiled yet. Call profile_kernel({number}) to profile this round."
+            elif self.config["mode"] == "profiler_guided":
                 reply["profile"] = self.profile(entry) or "Profiling was unavailable for this kernel."
             self.close_round(number)
         else:
@@ -438,16 +470,20 @@ def _single_agent(store, state, model, guidance, harness, budget, environment):
     config = state["config"]
     session_number = 1 + len(list((store.root / "internal/single_agent").glob("session_*.json")))
     session = _SingleAgentSession(store, state, harness, budget, guidance, session_number)
+    profiled = config["mode"] == "profiler_guided"
     tool = Tool("submit_kernel", "Submit a complete kernel. The controller builds and checks it; a correct kernel "
-                "is timed against round 0 and profiled, and the result is returned.",
+                f"is timed against round 0{' and profiled' if profiled else ''}, and the result is returned.",
                 Submission if show_catalog(config) else FreeSubmission, session.submit)
     prompt_root = store.root / "internal/prompts"
+    if rlm_enabled(config):
+        return _single_agent_rlm(store, state, model, guidance, harness, budget, environment, session,
+                                 session_number, prompt_root)
     if show_catalog(config):
         agent = build_agent("single_agent", model, [tool], lambda *_: False, config, prompt_root=prompt_root,
                             guidance=guidance)
     else:  # No catalog: a system prompt without it, and the agent names its own strategies.
         agent = build_agent("single_agent", model, [tool], lambda *_: False, config, prompt_root=prompt_root,
-                            system="system_no_catalog.md")
+                            system="system_no_catalog.md" if profiled else "system_no_catalog_no_profile.md")
     agent.should_stop, agent.on_text, agent.full_inputs = session.done, session.on_text, False
     session.agent = agent
     best = state["rounds"][state["best"]]
@@ -457,7 +493,54 @@ def _single_agent(store, state, model, guidance, harness, budget, environment):
     session.finish(trace)
 
 
-def optimize(spec: dict | None, config: dict | None, output: Path, resume=False) -> Path:
+def _single_agent_rlm(store, state, model, guidance, harness, budget, environment, session, session_number, prompt_root):
+    """single_agent with rlm.enabled: the same session, with submit_kernel called from a sandboxed IPython kernel."""
+    from . import rlm
+    config = state["config"]
+    work = store.root / "internal/single_agent" / f"session_{session_number:02d}"
+    agent = rlm.single_agent(store, state, model, guidance, harness, RoundTools(store, state, budget), session, work,
+                             _prompt("single_agent", "system_rlm.md", prompt_root), session_number)
+    session.agent = agent
+
+    def check(_answer):
+        # At the turn limit the agent can no longer submit, so its answer is accepted and the run ends there.
+        if not session.done() and not agent.finalizing:
+            left = config["limits"]["max_rounds"] - state["round"]
+            raise ValueError(f"{left} rounds are left. Keep optimizing and submitting kernels; write answer.json "
+                             "only after the last round.")
+
+    best = state["rounds"][state["best"]]
+    left = config["limits"]["max_rounds"] - state["round"]
+    previous = work.parent / f"session_{session_number - 1:02d}"
+    previous_trace = work.parent / f"session_{session_number - 1:02d}.json"
+    try:
+        if previous_trace.is_file() and (previous / "single_agent_workspace").is_dir():
+            # A resumed run continues the earlier conversation: its messages, files and Python variables.
+            restored = agent.continue_from(previous, json.loads(previous_trace.read_text()))
+            session.bounds[session.number][0] = session.steps()
+            store.event("single_agent_continued", session=session_number, turns=restored["turns"],
+                        variables=len(restored["variables"]), error=restored["error"])
+            variables = ("Your Python variables and files are restored." if not restored["error"] else
+                         "Your files are restored, but your Python variables could not be; define what you need again.")
+            task = (f"The run continues: {left} more rounds are available, starting with round {state['round'] + 1}. "
+                    f"This is the same conversation. {variables} The fastest correct round so far is round "
+                    f"{best['round']} ({best['speedup_vs_baseline']:.3f}x). Keep optimizing and submitting kernels. "
+                    "answer.json was removed: write it again only after the last round.")
+        else:
+            # No profile in the task: the agent profiles rounds on demand with profile_kernel.
+            task = (_prompt("single_agent", "input_rlm.md", prompt_root).rstrip() + "\n\n" +
+                    messages.single_agent_message(state, environment, state.get("device"),
+                                                  session.code(best["round"]), None, session.limit))
+        trace = agent.ask(task, check)
+    finally:
+        agent.close()
+    if trace["state"] == "success" and not session.done():
+        trace = {**trace, "state": "max_steps_error"}  # Stopped by the turn limit, not by finishing the rounds.
+    session.finish(trace)
+
+
+def optimize(spec: dict | None, config: dict | None, output: Path, resume=False, max_rounds: int | None = None) -> Path:
+    """With resume, max_rounds raises the frozen round limit, so a completed run continues with more rounds."""
     store = ArtifactStore(output)
     if not resume:
         baseline(spec, config, store.root)
@@ -467,6 +550,14 @@ def optimize(spec: dict | None, config: dict | None, output: Path, resume=False)
         if not state.get("baseline_ready"):
             baseline(None, None, store.root, resume=True)
             state = store.load_state()
+        if max_rounds is not None:
+            if max_rounds < state["round"]:
+                raise ValueError(f"max_rounds {max_rounds} is below the {state['round']} rounds already finished")
+            state["config"]["limits"]["max_rounds"] = max_rounds
+            if state["status"] == "complete":
+                state["status"] = "running"
+            store.save_state(state)
+            store.metadata(state["spec"], state["config"])
     if state["status"] in {"complete", "stopped"} or not state.get("baseline_ready"):
         return store.root
     config = state["config"]

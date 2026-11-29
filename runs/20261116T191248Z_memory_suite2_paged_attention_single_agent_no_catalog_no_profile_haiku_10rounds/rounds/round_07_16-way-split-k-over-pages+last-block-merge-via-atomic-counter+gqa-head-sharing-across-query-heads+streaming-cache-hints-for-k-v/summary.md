@@ -1,0 +1,1 @@
+Round 7: same split-K design as round 6, with the split factor raised from 8 to 16. That gives 8192 blocks for the timed shape, so the tail shrinks further, at the cost of a larger workspace (about 17 MB static) and more last-block merge work. Inner loop, streaming loads and fallback path are unchanged.

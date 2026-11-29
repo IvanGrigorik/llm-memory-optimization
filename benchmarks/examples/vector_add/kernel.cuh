@@ -2,7 +2,6 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 
-// Correct but deliberately strided across each warp: a useful memory diagnosis.
 __global__ void vector_add_kernel(const float* a, const float* b, float* out, std::size_t n) {
     std::size_t i = static_cast<std::size_t>(threadIdx.x) * gridDim.x + blockIdx.x;
     const std::size_t stride = static_cast<std::size_t>(blockDim.x) * gridDim.x;

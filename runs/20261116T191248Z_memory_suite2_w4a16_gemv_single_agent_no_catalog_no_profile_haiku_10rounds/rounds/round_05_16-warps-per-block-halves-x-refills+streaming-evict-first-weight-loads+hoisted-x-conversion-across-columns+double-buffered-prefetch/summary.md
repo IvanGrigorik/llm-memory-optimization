@@ -1,0 +1,1 @@
+Round 3 kernel (0.547 ms) with 16 warps per block: 64 columns per block (4 per warp), so x is staged and re-read from L2 half as often (about 115 MB of x traffic instead of 229 MB). Occupancy stays at one 512-thread block per SM (16 warps), the same as round 3. Streaming weight loads, hoisted x conversion, and next-pass prefetch are unchanged.

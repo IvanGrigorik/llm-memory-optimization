@@ -1,0 +1,205 @@
+layout_version: 3
+benchmark:
+  id: memory_w4a16_gemv
+  source_dir: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/w4a16_gemv
+  editable_paths:
+  - kernel.cuh
+  build:
+  - nvcc
+  - -O3
+  - -lineinfo
+  - -std=c++17
+  - -arch={cuda_arch}
+  - -Xcompiler
+  - -fopenmp
+  - '{source_dir}/driver.cu'
+  - -o
+  - '{binary}'
+  run:
+  - '{binary}'
+  - --mode
+  - '{mode}'
+  - --size
+  - '{size}'
+  - --seed
+  - '{seed}'
+  - --warmups
+  - '{warmups}'
+  - --samples
+  - '{samples}'
+  correctness_cases:
+  - id: canonical_m4_n57344_k16384_seed7
+    size: 57344
+    seed: 7
+  - id: tiny_m1_n1_k128_seed5
+    size: 1
+    seed: 5
+  - id: m3_n1000_k384_seed11
+    size: 1000
+    seed: 11
+  - id: m16_n4096_k4096_seed13
+    size: 4096
+    seed: 13
+  - id: m1_n28672_k8192_seed17
+    size: 28672
+    seed: 17
+  - id: m2_n3001_k1024_seed19
+    size: 3001
+    seed: 19
+  performance_cases:
+  - id: canonical_m4_n57344_k16384
+    size: 57344
+    seed: 23
+  kernel_name: w4a16_gemv_kernel
+  atol: 0.0
+  rtol: 0.0
+  description: 'Decode GEMV with 4-bit weights: y[4][57344] = x[4][16384] (FP16) times
+    int4 weights with one FP16 scale per 128 weights (448 MiB packed weights + 14
+    MiB scales), FP32 output.'
+  provenance: Project-owned benchmark (benchmarks/memory); driver and baseline written
+    for the memopt memory suite 2.
+  contract:
+    interface: launch_w4a16_gemv(const __half* x, const unsigned int* qweight, const
+      __half* scales, float* y, int m, int n, int k, cudaStream_t stream)
+    semantics: y[r][c] = sum over kk < k of x[r][kk] * W[c][kk], with W[c][kk] = (((qweight[c
+      * (k/8) + kk/8] >> (4 * (kk % 8))) & 15) - 8) * scales[c * (k/128) + kk/128].
+      x is [m][k] row-major, qweight is [n][k/8] uint32 (8 nibbles per word, low nibble
+      first), scales is [n][k/128], y is [m][n] row-major.
+    dtype: x and scales are FP16, qweight packs unsigned 4-bit values, y is FP32.
+      Accumulate in FP32 (no FP16 accumulation); values are chosen so FP32 sums are
+      exact in any order. Inputs must stay unchanged and every y element must be written.
+    supported_sizes: 'Group size 128 is fixed; k is a multiple of 128 and at most
+      16384, m is 1 to 16, n is arbitrary. Timed: m = 4, n = 57344, k = 16384. Correctness
+      also covers (m, n, k) = (1, 1, 128), (3, 1000, 384), (16, 4096, 4096), (1, 28672,
+      8192) and (2, 3001, 1024). size selects the workload from the driver''s fixed
+      table; m, n and k are passed at run time.'
+    observable_outputs: Every output is compared exactly with a CPU sum, y is NaN-filled
+      first, and inputs must be unchanged. A 2048-value sample is also compared with
+      the baseline kernel.
+    timing: CUDA events on the supplied stream around each launch; ten warmups and
+      paired batches versus the baseline (round 0). Allocation and input generation
+      are excluded.
+    cache_policy: The canonical packed weights (448 MiB) are far above the 96 MiB
+      L2.
+    build: 'kernel.cuh is #included by the immutable driver.cu, which allocates data,
+      calls launch_w4a16_gemv on a non-default stream and checks results. One translation
+      unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler
+      -fopenmp driver.cu (OpenMP is for the driver''s CPU reference), with no -rdc
+      or extra library. kernel.cuh must define launch_w4a16_gemv and w4a16_gemv_kernel
+      and include its own headers. launch_w4a16_gemv may launch several kernels and
+      use temporary device memory it allocates and frees, as long as all work stays
+      on the supplied stream.'
+    restrictions: Only kernel.cuh may change. Preserve the launch_w4a16_gemv interface
+      and the literal w4a16_gemv_kernel name of the main kernel. Do not call cuSPARSE,
+      CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver,
+      shapes, distributions, timing or checks, do not cache results between calls,
+      and do not special-case particular input values or distributions. The weight
+      layout is fixed by the driver; any repacking must happen inside the timed launch.
+  manifest_path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_w4a16_gemv.yaml
+config:
+  model:
+    model_id: anthropic/claude-haiku-5-5
+    api_key_env: ANTHROPIC_API_KEY
+    stream: true
+    timeout: 120
+    max_tokens: 32768
+    reasoning_effort: high
+    retries:
+      enabled: true
+      max_attempts: 3
+      initial_delay_seconds: 1
+      delay_step_seconds: 2
+      max_delay_seconds: 30
+    input_cost_per_million: 0.1
+    output_cost_per_million: 0.5
+  cuda_arch: sm_89
+  sanitizer: required
+  mode: source_only
+  strategy_guidance:
+    source: memory_optimization_strategy.json
+    show_catalog: false
+  method: single_agent
+  agent_steps:
+    finder: 50
+    fixer: 50
+    single_agent: 150
+  limits:
+    max_rounds: 10
+    max_repairs: 3
+    max_llm_calls: 100000
+    max_gpu_invocations: 5000
+    max_wall_minutes: null
+    max_cost_usd: 20
+  timeouts:
+    build: 120
+    check: 600
+    timing: 180
+    profile: 600
+  timing:
+    warmups: 10
+    batches: 5
+    samples_per_batch: 20
+  profiling:
+    collect_systems: false
+hardware:
+  tools:
+    nvcc:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.venv/lib/python3.12/site-packages/nvidia/cu13/bin/nvcc
+      version: 'nvcc: NVIDIA (R) Cuda compiler driver
+
+        Copyright (c) 2005-2026 NVIDIA Corporation
+
+        Built on Fri_May_08_10:53:34_AM_PDT_2026
+
+        Cuda compilation tools, release 13.2, V13.2.86
+
+        Build cuda_13.2.r13.2/compiler.37953736_0'
+      returncode: 0
+    ncu:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/nsight-compute/nsight-compute-2026.1.1/ncu
+      version: 'NVIDIA (R) Nsight Compute Command Line Profiler
+
+        Copyright (c) 2018-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 37634170) (public-release)'
+      returncode: 0
+    nsys:
+      available: false
+      path: null
+    compute-sanitizer:
+      available: true
+      path: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/.cuda/sanitizer/bin/compute-sanitizer
+      version: 'NVIDIA (R) Compute Sanitizer
+
+        Copyright (c) 2020-2026 NVIDIA Corporation
+
+        Version 2026.1.1.0 (build 38000597) (public-release)'
+      returncode: 0
+    nvidia-smi:
+      available: true
+      path: /usr/bin/nvidia-smi
+      version: 'NVIDIA-SMI version  : 595.99.02
+
+        NVML version        : 595.99
+
+        DRIVER version      : 595.99.02
+
+        CUDA Version        : 13.2'
+      returncode: 0
+  gpus:
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-7f2ae897-96ff-9468-693b-5edb72824d0f
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  - name: NVIDIA RTX 6000 Ada Generation
+    uuid: GPU-d1387f31-7f66-4d45-b18f-d75d94401739
+    driver_version: 595.99.02
+    compute_capability: '8.9'
+  errors: []
+strategy_guidance:
+  prompt_set: memopt_prompts
+  source: /workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json
+  catalog_sha256: c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c
+  prompts_sha256: c377e8c57389137169e820f1a94d6eeee6cdc1234cbe5d6d3538107accd5d08c

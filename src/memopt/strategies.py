@@ -91,7 +91,7 @@ def snapshot_guidance(root: Path, config: dict) -> dict:
     # Validate the complete prompt set before leaving a partial run snapshot.
     for role, filenames in {"finder": ("system.md", "input.md"),
                             "fixer": ("system.md", "input.md", "repair_input.md"),
-                            "single_agent": ("system.md", "system_no_catalog.md", "input.md")}.items():
+                            "single_agent": ("system.md", "system_no_catalog.md", "system_no_catalog_no_profile.md", "input.md")}.items():
         for filename in filenames:
             text = (PROMPT_ROOT / role / filename).read_text(encoding="utf-8")
             if filename == "system.md" and PLACEHOLDER not in text:

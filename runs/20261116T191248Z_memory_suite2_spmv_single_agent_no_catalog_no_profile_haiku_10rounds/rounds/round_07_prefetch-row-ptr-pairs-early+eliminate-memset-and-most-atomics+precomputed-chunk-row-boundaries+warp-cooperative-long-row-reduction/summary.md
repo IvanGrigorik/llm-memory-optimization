@@ -1,0 +1,1 @@
+Same design as round 6 (no memset, plain stores for chunk-contained rows, atomics only for the straddling row, warp-reduced long segments, L1-bypassing x gathers). Adds row_ptr prefetching: the first row pair is loaded at kernel start alongside the product loads, and each iteration prefetches the next pair, removing a dependent round trip in the row phase.

@@ -68,6 +68,8 @@ def parser() -> argparse.ArgumentParser:
             inputs = command.add_mutually_exclusive_group(required=True)
             inputs.add_argument("--benchmark", help="Benchmark YAML manifest")
             inputs.add_argument("--resume", help="Resume an existing run with its frozen configuration")
+            command.add_argument("--max-rounds", type=int,
+                                 help="With --resume: raise the run's round limit, continuing a completed run")
         else:
             command.add_argument("--benchmark", required=True, help="Benchmark YAML manifest")
         command.add_argument("--config", help="YAML overrides merged over the packaged defaults")
@@ -127,9 +129,12 @@ def main(argv: list[str] | None = None) -> int:
             if any((arguments.config, arguments.output, arguments.mode, arguments.cuda_arch)):
                 raise ValueError("Resume uses the saved configuration; omit --config, --output and setting overrides")
             with gpu_lock():
-                run = loop.optimize(None, None, Path(arguments.resume).resolve(), resume=True)
+                extra = {"max_rounds": arguments.max_rounds} if arguments.max_rounds is not None else {}
+                run = loop.optimize(None, None, Path(arguments.resume).resolve(), resume=True, **extra)
                 print(run)
             return _run_exit_status(run)
+        if getattr(arguments, "max_rounds", None) is not None:
+            raise ValueError("--max-rounds only applies with --resume; set limits.max_rounds in the config instead")
         overrides = {key: value for key, value in {
             "mode": arguments.mode, "cuda_arch": arguments.cuda_arch,
         }.items() if value is not None}

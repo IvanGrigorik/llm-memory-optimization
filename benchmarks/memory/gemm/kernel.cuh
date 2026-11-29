@@ -9,12 +9,7 @@ namespace gemm_baseline {
 constexpr int BM = 64, BN = 64, BK = 16, THREADS = 128;  // 4 warps in a 2x2 layout, 32x32 outputs each
 }
 
-// C[M,N] = A[M,K] * B[K,N], all row-major. Each block computes a 64x64 tile of C.
-// Per 16-wide K step, the block copies the A and B tiles from global into shared
-// memory with scalar half loads (zero-filling out-of-range elements), waits at
-// __syncthreads, runs the WMMA 16x16x16 multiplies, and waits again. There is one
-// shared-memory stage, no padding, and no copy/compute overlap. Each warp stages
-// its accumulators through shared memory so ragged edges can be stored with bounds checks.
+// C[M,N] = A[M,K] * B[K,N], all row-major.
 __global__ void __launch_bounds__(128) gemm_kernel(const __half* __restrict__ A, const __half* __restrict__ B,
                                                    float* __restrict__ C, int M, int N, int K) {
     using namespace nvcuda;

@@ -1,0 +1,1 @@
+Doubled the tile to 16384 elements (512 threads x 8 uint4) so the grid drops from 32768 to 16384 blocks. The look-back prefix-propagation chain cost scales with tile count/32, so this should roughly halve that component while keeping the same 2 GiB single-pass traffic and the same static epoch-tagged status array with no per-call allocation.

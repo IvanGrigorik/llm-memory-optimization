@@ -1,0 +1,11 @@
+I'll build on round 0 (the only correct round) and wrote `answer.json`.
+
+**Rationale**
+- Rounds 1 and 2 both failed correctness with memory faults (out-of-bounds `float4` reads past the last column; misaligned shared stores) and, from their summaries, they keep two risky patterns worth abandoning: nibble-unpacking with per-thread scale lookups in the hot loop, and a per-thread "column group" mapping where a thread's 4 columns come from raw `col*4` indexing (not column-block contiguous), so a 16 B weight load spans unrelated columns and misaligns. Round 2's `float4 acc[16]` ex-register-blocking is also heavy on registers.
+- Baseline bottleneck is clear from source: one thread per output element, scalar nibble loop reading `x` per element (no reuse of `x` across the `n` dimension) and per-nibble scale computation — DRAM/LSU bound with no vectorization.
+- Experiment: (1) **Unvectorized loads** — 16 B `uint4`-style loads of packed weights and `x`, `__half2`/`float4` stores; (2) **Missing reuse** — one tile of `x` rows staged in shared memory (padded, properly aligned) reused across a tile of output columns, so `x` is fetched once per tile rather than once per column; (3) a *light* **Global atomics and cross-block exchange** — only if the m-small shapes are latency-bound: round-0-style redundancy removed, and a small split-k over 2 blocks with per-block FP32 partials combined through a scratch buffer/L2 (no hot-loop atomics, no FIFO of FP16 partials along k).
+- Deliberately left out: exposed-latency `cp.async` pipelining (tried in round 2, along with the buggy machinery) and over-wide/FP8 data types (weights are already 4-bit and the FP16 tolerance floor dominates).
+
+```json
+{"base_round": 0, "strategies": ["Unvectorized loads", "Missing reuse", "Global atomics and cross-block exchange"]}
+```

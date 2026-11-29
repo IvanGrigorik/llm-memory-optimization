@@ -1,0 +1,1 @@
+Kept the round-12 wins for m=1 (four-deep weight prefetch, whole-x-row staging, no loop barrier) and m=64 (BN=64 tile with 16 warps, 2-way k split, partials overlaid on the dead x tile, halving the x L2 re-reads) but restored the narrower BN=32 / 8-warp block for m<=16, which regressed from 0.050 to 0.070 ms when widened. m<=32 keeps BN=64 with a 4-way k split.

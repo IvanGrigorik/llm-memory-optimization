@@ -27,6 +27,8 @@ class ScriptedModel:
         action = action() if callable(action) else action
         if isinstance(action, BaseException):
             raise action
+        if isinstance(action, ModelResponse):
+            return action
         if isinstance(action, str):
             return response(action, input_tokens=self.input_tokens, output_tokens=self.output_tokens)
         name, arguments = action

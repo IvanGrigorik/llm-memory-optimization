@@ -1,0 +1,1 @@
+Round-9 design with 16384 nonzeros per block (1024 threads x 16). Shared arrays moved to dynamic shared memory (~78KB, raised with cudaFuncSetAttribute) to fit the 48KB static-limit build error. One block of 1024 threads per SM. Same plain-store / straddler-atomic scheme, no memset, L1-bypassing x gathers.

@@ -2,8 +2,6 @@
 #pragma once
 #include <cuda_runtime.h>
 
-// CSR-scalar: one thread per row. Neighbouring threads walk different rows, so the col_idx/values loads of a warp
-// are scattered, and a warp waits for its longest row.
 __global__ void spmv_kernel(const int* __restrict__ row_ptr, const int* __restrict__ col_idx,
                             const float* __restrict__ values, const float* __restrict__ x, float* __restrict__ y,
                             int rows) {

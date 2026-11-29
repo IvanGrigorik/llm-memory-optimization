@@ -1,0 +1,601 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "running",
+  "spec": {
+    "id": "memory_w4a16_gemm",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/w4a16_gemm",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "m1_n11008_k4096_seed7",
+        "size": 11001,
+        "seed": 7
+      },
+      {
+        "id": "m16_n11008_k4096_seed7",
+        "size": 11016,
+        "seed": 7
+      },
+      {
+        "id": "m64_n11008_k4096_seed7",
+        "size": 11064,
+        "seed": 7
+      },
+      {
+        "id": "tiny_m1_n256_k128_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "m3_n512_k256_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "m16_n768_k1024_seed13",
+        "size": 16,
+        "seed": 13
+      },
+      {
+        "id": "m64_n2048_k4096_seed17",
+        "size": 64,
+        "seed": 17
+      },
+      {
+        "id": "m33_n1024_k512_seed19",
+        "size": 33,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "m1_n11008_k4096",
+        "size": 11001,
+        "seed": 23
+      },
+      {
+        "id": "m16_n11008_k4096",
+        "size": 11016,
+        "seed": 23
+      },
+      {
+        "id": "m64_n11008_k4096",
+        "size": 11064,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "w4a16_gemm_kernel",
+    "atol": 33.0,
+    "rtol": 0.0,
+    "description": "GEMM with 4-bit weights: y[m][11008] = x[m][4096] (FP16) times int4 weights with one FP16 scale per 128 weights (22 MiB packed weights), FP16 output, timed at m = 1, 16 and 64.",
+    "provenance": "Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite.",
+    "contract": {
+      "interface": "Two functions. prepare_w4a16_weights(const unsigned int* qweight, const __half* scales, unsigned int* packed_w, __half* packed_s, int n, int k, cudaStream_t stream) runs once per process before any launch and is not timed. launch_w4a16_gemm(const __half* x, const unsigned int* packed_w, const __half* packed_s, __half* y, int m, int n, int k, cudaStream_t stream) is timed and receives only the prepared buffers.",
+      "semantics": "y[r][c] = sum over kk < k of x[r][kk] * W[c][kk], with W[c][kk] = (((qweight[c * (k/8) + kk/8] >> (4 * (kk % 8))) & 15) - 8) * scales[c * (k/128) + kk/128]. x is [m][k] row-major, qweight is [n][k/8] uint32 (8 nibbles per word, low nibble first), scales is [n][k/128], y is [m][n] row-major. packed_w has the same size as qweight (n * k / 8 uint32) and packed_s the same size as scales (n * k / 128 halves); prepare_w4a16_weights may store the weights and scales in them in any layout and order. The baseline simply copies them.",
+      "dtype": "x, scales and y are FP16; qweight packs unsigned 4-bit values. x may hold any finite FP16 values of any magnitude. An output passes if it equals the exact sum rounded once to FP16, or if its error is at most sum_k |x * w| / 1024.",
+      "supported_sizes": "Group size 128 is fixed; k is a multiple of 128 (up to 4096), n is a multiple of 256, m is 1 to 64. Timed: (m, n, k) = (1, 11008, 4096), (16, 11008, 4096) and (64, 11008, 4096); the speedup is the geometric mean over the three. Correctness also covers (1, 256, 128), (3, 512, 256), (16, 768, 1024), (64, 2048, 4096) and (33, 1024, 512). size selects the workload from the driver's fixed table; m, n and k are passed at run time.",
+      "observable_outputs": "Every output is checked against a CPU sum, y is NaN-filled first, and inputs must be unchanged. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch, two warmups then timed launches, median. Before every launch the driver overwrites a buffer twice the L2 size, outside the timed interval, so each launch starts with a cold L2. prepare_w4a16_weights, allocation and input generation are excluded.",
+      "cache_policy": "The 22 MiB of packed weights would fit in the 96 MiB L2, but the L2 is cleared before every launch, so weights always come from DRAM.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls prepare_w4a16_weights once and launch_w4a16_gemm on a non-default stream, and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define prepare_w4a16_weights, launch_w4a16_gemm and w4a16_gemm_kernel and include its own headers.",
+      "restrictions": "Only kernel.cuh may change. Preserve both interfaces and the literal w4a16_gemm_kernel name of the main kernel. prepare_w4a16_weights may use host code, device kernels and temporary memory, but its result must depend only on qweight, scales, n and k, and it must leave qweight and scales unchanged. launch_w4a16_gemm may launch several kernels and keep a small scratch buffer allocated once, but nothing computed from x may carry over between calls, and all work stays on the supplied stream. Do not call cuBLAS, CUTLASS, CUB, Thrust or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, and do not special-case particular input values or distributions."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_w4a16_gemm.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "api_key_env": "DEEPINFRA_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 196608,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 3,
+        "initial_delay_seconds": 1,
+        "delay_step_seconds": 2,
+        "max_delay_seconds": 30
+      },
+      "input_cost_per_million": 0.098,
+      "output_cost_per_million": 0.294
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "profiler_guided",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": true
+    },
+    "method": "single_agent",
+    "agent_steps": {
+      "finder": 50,
+      "fixer": 50,
+      "single_agent": 400
+    },
+    "rlm": {
+      "enabled": true,
+      "kernel_python": ".rlm-kernel/bin/python",
+      "context_window": 524288
+    },
+    "limits": {
+      "max_rounds": 20,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 2,
+      "batches": 1,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "c395900170b0661778bca29e02853911dba48d9824e1dd2657a6e99edf4ec0ea"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_00/source",
+    "source_hash": "539c399b192d2afaaa9da7abc7ad90277d5b6cf4570ad0dcd3b3d84a018e50a3"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 0.181247994,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_00/source",
+      "source_hash": "539c399b192d2afaaa9da7abc7ad90277d5b6cf4570ad0dcd3b3d84a018e50a3",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_uncoalesced-access+bank-conflicts+unvectorized-loads+missing-reuse",
+      "strategies": [
+        "Uncoalesced access",
+        "Bank conflicts",
+        "Unvectorized loads",
+        "Missing reuse"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 3,
+      "summary": "Fixed launch argument order (m,n,k) and removed the local slot table (explicit pair mapping). Tiled W4A16 GEMM: prepare repacks weights word-major [k/8][n] and scales group-major so warps read 32 columns coalesced; x staged k-major in fp32 shared with warp-broadcast float4 reads; weights dequantized to exact small ints in fp16 shared with a 66-half padded stride; scale folded per 128-k group in fp32.",
+      "error": null,
+      "ms": 0.161791995,
+      "speedup_vs_baseline": 5.402911723536497,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_01/attempt-3/source",
+      "source_hash": "a119675080630419ea49271a31cd8fd3a125b6de00d309f076699f77482c9e32",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_01/attempt-3/build/kernel"
+    },
+    {
+      "round": 2,
+      "name": "round_02_missing-reuse+uncoalesced-access+bank-conflicts+unvectorized-loads",
+      "strategies": [
+        "Missing reuse",
+        "Uncoalesced access",
+        "Bank conflicts",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Replaced the hand-written mma fragments with the wmma API (load_matrix_sync / mma_sync / store_matrix_sync), so all fragment layouts are handled by the toolkit; the group scale is now folded into the fp16 weight dequantization (round(q*s), then fp32 accumulation in the tensor cores), removing the per-group accumulator rescale. Tiles: A fp16 [BM][72], B fp16 [BN][72] (dequantized int4 + scale), warp tiles 16x16, BN=64, one k-stage at a time with 16B global loads and coalesced half2 output stores.",
+      "error": "or namespace name\n              wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;\n                                                                 ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(105): error: identifier \"fa\" is undefined\n              wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;\n                                                                                  ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(106): error: name followed by \"::\" must be a class or namespace name\n              wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;\n              ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(106): error: type name is not allowed\n              wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;\n                                                         ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(106): error: name followed by \"::\" must be a class or namespace name\n              wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;\n                                                                 ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(106): error: identifier \"fb\" is undefined\n              wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;\n                                                                                  ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(107): error: name followed by \"::\" must be a class or namespace name\n              wmma::load_matrix_sync(fa, sA + (size_t)(wm * 16) * BKP + kk * 16, BKP);\n              ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(108): error: name followed by \"::\" must be a class or namespace name\n              wmma::load_matrix_sync(fb, sB + (size_t)(wn * 16) * BKP + kk * 16, BKP);\n              ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(109): error: name followed by \"::\" must be a class or namespace name\n              wmma::mma_sync(acc, fa, fb, acc);\n              ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(114): error: name followed by \"::\" must be a class or namespace name\n      wmma::store_matrix_sync(sC + (size_t)warp * 256, acc, 16, wmma::mem_row_major);\n      ^\n\n/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/kernel.cuh(114): error: name followed by \"::\" must be a class or namespace name\n      wmma::store_matrix_sync(sC + (size_t)warp * 256, acc, 16, wmma::mem_row_major);\n                                                                ^\n\n17 errors detected in the compilation of \"/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_02/attempt-4/source/driver.cu\".\n",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 3,
+      "name": "round_03_missing-reuse+uncoalesced-access+bank-conflicts+unvectorized-loads",
+      "strategies": [
+        "Missing reuse",
+        "Uncoalesced access",
+        "Bank conflicts",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 3,
+      "summary": "Tensor-core (wmma 16x16x16) W4A16 GEMM with the group scale applied in fp32 instead of folded into the fp16 weights, which restores accuracy (only summation order differs from the exact result). int4 weights dequantized to exact small integers in shared memory, x tile permuted with 2 byte-permutes to match the nibble extraction order, per-128-k group accumulator rescaled through a shared fp32 staging tile, coalesced half2 output stores. Block tiles: BM x 64 columns, warp tiles 16x16.",
+      "error": null,
+      "ms": 0.07683200015,
+      "speedup_vs_baseline": 10.198226415665479,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_03/attempt-3/source",
+      "source_hash": "03ab49ef5a9537eecc6921033fb914881594d946ffce71a226bae3526a53c0ab",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_03/attempt-3/build/kernel"
+    },
+    {
+      "round": 4,
+      "name": "round_04_bank-conflicts+uncoalesced-access+exposed-load-latency-synchronous-loads+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": false,
+      "attempts": 4,
+      "summary": "Fixed the fp16 magic constant (0x6400 per half builds 1024+nibble exactly; 0x4C00 was the wrong exponent), so one exact HSUB2 of 1032 turns the packed nibbles into (nibble-8). Otherwise unchanged: int4 weights dequantized straight into mma B-fragment registers (no shared weight tile, no bank conflicts), k-split warps for parallelism at m=1, x staged fp16 in shared with 16B loads permuted to the nibble order, group scale folded in fp32, partials combined via a small shared buffer.",
+      "error": "Correctness check failed: Candidate failed its independent CPU/reference check (m1_n11008_k4096_seed7: {\"m\": 1, \"n\": 11008, \"k\": 4096, \"inputs_unchanged\": true, \"wrong_outputs\": 11005, \"max_abs_error\": 250.037595, \"first_wrong_index\": 0, \"first_wrong_value\": 5.66015625, \"first_wrong_expected\": 0.0944683835}); Candidate failed its independent CPU/reference check (m16_n11008_k4096_seed7: {\"m\": 16, \"n\": 11008, \"k\": 4096, \"inputs_unchanged\": true, \"wrong_outputs\": 176094, \"max_abs_error\": 16048.7767, \"first_wrong_index\": 0, \"first_wrong_value\": 5.66015625, \"first_wrong_expected\": 0.0944683835}); Candidate failed its independent CPU/reference check (m64_n11008_k4096_seed7: {\"m\": 64, \"n\": 11008, \"k\": 4096, \"inputs_unchanged\": true, \"wrong_outputs\": 704411, \"max_abs_error\": 16095.8776, \"first_wrong_index\": 0, \"first_wrong_value\": 5.66015625, \"first_wrong_expected\": 0.0944683835}); Candidate failed its independent CPU/reference check (tiny_m1_n256_k128_seed5: {\"m\": 1, \"n\": 256, \"k\": 128, \"inputs_unchanged\": true, \"wrong_outputs\": 256, \"max_abs_error\": 4.66697056, \"first_wrong_index\": 0, \"first_wrong_value\": 0.283447266, \"first_wrong_expected\": 2.15846045}); Candidate failed its independent CPU/reference check (m3_n512_k256_seed11: {\"m\": 3, \"n\": 512, \"k\": 256, \"inputs_unchanged\": true, \"wrong_outputs\": 1522, \"max_abs_error\": 0.49155973, \"first_wrong_index\": 0, \"first_wrong_value\": 0.0308227539, \"first_wrong_expected\": 0.00403808186}); Candidate failed its independent CPU/reference check (m16_n768_k1024_seed13: {\"m\": 16, \"n\": 768, \"k\": 1024, \"inputs_unchanged\": true, \"wrong_outputs\": 12201, \"max_abs_error\": 91.8328334, \"first_wrong_index\": 0, \"first_wrong_value\": -0.0872802734, \"first_wrong_expected\": -7.30606134e-05}); Candidate failed its independent CPU/reference check (m64_n2048_k4096_seed17: {\"m\": 64, \"n\": 2048, \"k\": 4096, \"inputs_unchanged\": true, \"wrong_outputs\": 129370, \"max_abs_error\": 202.262938, \"first_wrong_index\": 0, \"first_wrong_value\": -10.8828125, \"first_wrong_expected\": -0.380634651}); Candidate failed its independent CPU/reference check (m33_n1024_k512_seed19: {\"m\": 33, \"n\": 1024, \"k\": 512, \"inputs_unchanged\": true, \"wrong_outputs\": 33637, \"max_abs_error\": 55.5283169, \"first_wrong_index\": 0, \"first_wrong_value\": 3.16601562, \"first_wrong_expected\": 2.3539493})",
+      "ms": null,
+      "speedup_vs_baseline": null
+    },
+    {
+      "round": 5,
+      "name": "round_05_bank-conflicts+uncoalesced-access+exposed-load-latency-synchronous-loads+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 3,
+      "summary": "Fixed the warp mapping: k-split warp groups are now contiguous (kw = warp/WT, wt = warp%WT), matching both the per-group shared staging (thread range kw*WT*32) and the partials index q*WT+wt. Previously half of each x tile was never written, which explains the garbage/Inf outputs. Kernel: int4 weights dequantized straight into mma B-fragment registers (no shared weight tile, no bank conflicts), per-k-slice double-buffered x tile in shared, group scale folded in fp32, k-split partials reduced in a small shared buffer; configs per m to balance warps and mma work.",
+      "error": null,
+      "ms": 0.0522239991,
+      "speedup_vs_baseline": 13.714911013534248,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_05/attempt-3/source",
+      "source_hash": "75e50620d3265d09705c92f500282cd15aa4c3b19132b07b176f1166b01ebe24",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_05/attempt-3/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_bank-conflicts+uncoalesced-access+exposed-load-latency-synchronous-loads+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Removed the pointless x-tile double buffer (the two barriers per stage made it useless) and dropped the trailing barrier, which halves shared memory per block and raises resident blocks/SM. For m>32 each warp now covers two n8 tiles (BN=64, T=8), so the mma A-fragment shared loads amortize over twice the mma work and the L1/L2 x re-reads halve. Small-m configs unchanged (BM16 with 4-way k split for parallelism at m=1).",
+      "error": null,
+      "ms": 0.058191999800000005,
+      "speedup_vs_baseline": 13.719572337869753,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_06/attempt-1/source",
+      "source_hash": "7365c9e46eaa1ba7dfe4a9d5faec66560b0409285fa8a33af7cec5c03dbd2d97",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_06/attempt-1/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_exposed-load-latency-synchronous-loads+bank-conflicts+uncoalesced-access+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Double-buffered the per-group scale array: with the x prefetch issued before the current product, the single scale slot was overwritten by the next group before the folding step read it (that was the small residual error). sS is now [2][BN] indexed by group parity, matching the double-buffered x tile. Same kernel otherwise: int4 weights dequantized straight into mma B-fragment registers, per-k-slice x tile in shared, fp32 group scaling, k-split partials reduced in shared.",
+      "error": null,
+      "ms": 0.0624639988,
+      "speedup_vs_baseline": 13.255628868958546,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_07/attempt-2/source",
+      "source_hash": "fe10278e8ff6b57c0c0a69ab0c17e8473478f3f790936f52be4a09a360ddf0a7",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_07/attempt-2/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_exposed-load-latency-synchronous-loads+bank-conflicts+uncoalesced-access+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Reverted the m>16 block shapes to the round-5 winners (BN=32, one n8 tile per warp: BM32/4 warps with a 2-way k split for m<=32, BM64/4 warps for m>32) - widening to two n8 tiles per warp reduced block count and occupancy and cost time - while keeping the now-correct double-buffered x-tile pipeline and double-buffered scale array for the m<=16 path, where DRAM latency hiding matters most.",
+      "error": null,
+      "ms": 0.0542719997,
+      "speedup_vs_baseline": 13.341718131884493,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "cd0c6692347a6fc59eeefb17bb1e2fd6c4e3bf62eab0f4ca32b213a9a6d51329",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_exposed-load-latency-synchronous-loads+bank-conflicts+uncoalesced-access+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Raised parallelism for the m>=16 shapes, where the grid collapsed to 344 blocks of 4 warps (only ~310 threads/SM, so DRAM latency was unhidden): m<=16 uses BM16 (exactly one 16-row mma tile, no wasted rows) with a 4-way k split and 8 warps; m<=32 uses BM32 with 4-way k split and 8 warps; m>32 uses BM64 with a 2-way k split and 8 warps (2 n8 tiles per warp) to keep the partials buffer small enough for 2 blocks/SM. Dropped the double-buffered x tile, which cost more occupancy than the latency it hid.",
+      "error": null,
+      "ms": 0.0491520017,
+      "speedup_vs_baseline": 13.739031094786043,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "f9c82304bd39a3c91b22a4e4f39b68f0c9d6e19319715771cf97a6ed42294139",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_09/attempt-1/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_exposed-load-latency-synchronous-loads+bank-conflicts+uncoalesced-access+missing-reuse+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Missing reuse",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 3,
+      "summary": "Made the k-stage a template parameter: 128 (one full scale group per stage, halving barrier round-trips and amortizing each stage's load latency) for m<=32 where the x tile is small, and 64 for m>32 where a 128-wide tile plus the k-split partials would exceed the 48 KB per-block shared limit and force a single resident block per SM. Everything else is the round-9 design: int4 weights dequantized straight into mma B-fragment registers, per-k-slice x tile in shared with 16B loads, fp32 group scaling, partials reduced in shared.",
+      "error": null,
+      "ms": 0.0532479994,
+      "speedup_vs_baseline": 15.073946162000565,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_10/attempt-3/source",
+      "source_hash": "b2151edf1abc4f266991f7436041a13d0c84357e2cd12217cd33e155b5858fab",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_10/attempt-3/build/kernel"
+    },
+    {
+      "round": 11,
+      "name": "round_11_exposed-load-latency-synchronous-loads+missing-reuse+bank-conflicts+uncoalesced-access+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Specialised m==1 path: the whole x row (k halves) is staged in shared memory once, so the k loop has no __syncthreads() and no per-stage staging latency (previously 32 barrier-separated stages where 15/16 of the tile was zero-fill). Warps free-run: 8 warps = 4 k-split groups x 2 n8 tiles, BN=32, weights decoded straight into mma B registers with one-chunk-ahead prefetch. Also dropped `volatile` from the mma asm so ptxas can hoist the independent global weight loads, and made the k-split factor a true divisor of the group count. Other m paths unchanged.",
+      "error": null,
+      "ms": 0.0542719997,
+      "speedup_vs_baseline": 15.936416939604445,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_11/attempt-1/source",
+      "source_hash": "ea06feb33e56d3f69c408c3349e26db27a0b202983fc8b46e313ed0f6e1076c8",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_11/attempt-1/build/kernel"
+    },
+    {
+      "round": 12,
+      "name": "round_12_missing-reuse+exposed-load-latency-synchronous-loads+uncoalesced-access+bank-conflicts+unvectorized-loads",
+      "strategies": [
+        "Missing reuse",
+        "Exposed load latency (synchronous loads)",
+        "Uncoalesced access",
+        "Bank conflicts",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Same design as the previous attempt (BN=64 tiles for m>=2, 16-warp blocks, k-split partials overlaid on the dead x staging area, four-deep weight prefetch at m=1) with the shared-memory request fixed to max(x tile, partials buffer): for small k the x tile is smaller than the partials buffer, which previously wrote past the end of dynamic shared memory.",
+      "error": null,
+      "ms": 0.0450560004,
+      "speedup_vs_baseline": 15.157873587294777,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_12/attempt-2/source",
+      "source_hash": "f05b7bfeadbe6406b191be6a80b71227c2641e2ed870dead4e188c6b49b49a08",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_12/attempt-2/build/kernel"
+    },
+    {
+      "round": 13,
+      "name": "round_13_missing-reuse+exposed-load-latency-synchronous-loads+uncoalesced-access+bank-conflicts+unvectorized-loads",
+      "strategies": [
+        "Missing reuse",
+        "Exposed load latency (synchronous loads)",
+        "Uncoalesced access",
+        "Bank conflicts",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Kept the round-12 wins for m=1 (four-deep weight prefetch, whole-x-row staging, no loop barrier) and m=64 (BN=64 tile with 16 warps, 2-way k split, partials overlaid on the dead x tile, halving the x L2 re-reads) but restored the narrower BN=32 / 8-warp block for m<=16, which regressed from 0.050 to 0.070 ms when widened. m<=32 keeps BN=64 with a 4-way k split.",
+      "error": null,
+      "ms": 0.0450560004,
+      "speedup_vs_baseline": 15.980246091493802,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_13/attempt-1/source",
+      "source_hash": "f5eeaefd498e1849ad8ac74a8bf979880191178f3b0a59a9369cf1d1db29cf1e",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_13/attempt-1/build/kernel"
+    },
+    {
+      "round": 14,
+      "name": "round_14_exposed-load-latency-synchronous-loads+missing-reuse+bank-conflicts+uncoalesced-access+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Three shape changes: (1) m>=17 now uses BM32/BN64 with 4-way k split, 16 warps and 2 n8 tiles per warp, so 8 A-fragment shared loads feed 4 mma instead of 16 per 4, and the grid grows from 172 to 344 blocks; (2) m<=16 uses an 8-way k split (16 warps) to raise the warp count from 2752 to 5504; (3) m=1 also gets 16 warps so twice as many weight loads are in flight. Also removed the redundant barrier before publishing k-split partials (the k loop already ends with one).",
+      "error": null,
+      "ms": 0.0512639992,
+      "speedup_vs_baseline": 17.205490913939627,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_14/attempt-1/source",
+      "source_hash": "d973f6b2756337d179862072da38c485d34e2b7c4ade0b4b3389d4c80b0c37ba",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_14/attempt-1/build/kernel"
+    },
+    {
+      "round": 15,
+      "name": "round_15_exposed-load-latency-synchronous-loads+missing-reuse+bank-conflicts+uncoalesced-access+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Deepened the packed-weight prefetch. m=1: each loop batch now covers exactly one 128-k scale group (8 k16 chunks, PD=8), so 8 weight loads are in flight and the group fold happens unconditionally per batch; back to 8 warps (WK=4), the faster variant. m>=2: a rolling PD=4-chunk register pipeline inside each k stage whose refill is issued *after* the consuming mma (so it cannot overwrite a live slot), plus the next stage's first 4 chunk loads issued before the stage barrier so their DRAM latency overlaps the barrier and the x staging.",
+      "error": null,
+      "ms": 0.0450560004,
+      "speedup_vs_baseline": 16.71221358067383,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_15/attempt-2/source",
+      "source_hash": "f2b7b94a148d13a9ace3c48a4fdf9407c7c1069ba4ae79890162a914ec1a2bc3",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_15/attempt-2/build/kernel"
+    },
+    {
+      "round": 16,
+      "name": "round_16_missing-reuse+exposed-load-latency-synchronous-loads+bank-conflicts+uncoalesced-access+unvectorized-loads",
+      "strategies": [
+        "Missing reuse",
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Reverted the m>=2 inner loop to the faster round-14 one-chunk-ahead weight prefetch (the rolling 4-deep pipeline cost more registers than the latency it hid) while keeping the m=1 eight-chunk batch. For m>32 the block tile is now BN=128 with BM=16 and 16 warps: the block count stays 344 (4 m-tiles x 86 n-tiles) but the x tile is re-read from L2 half as often (90 MB -> 45 MB), which is the dominant L2 traffic at m=64.",
+      "error": null,
+      "ms": 0.04420800135,
+      "speedup_vs_baseline": 16.571232411209824,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_16/attempt-1/source",
+      "source_hash": "22b42df73e59727a845f8c82a5a6f9ab419c51261bb0df6ddc552d205d499800",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_16/attempt-1/build/kernel"
+    },
+    {
+      "round": 17,
+      "name": "round_17_exposed-load-latency-synchronous-loads+missing-reuse+bank-conflicts+uncoalesced-access+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Missing reuse",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round-14 shapes exactly (m<=16: BM16/BN32, 16 warps, 8-way k split; m>16: BM32/BN64, 16 warps, 4-way k split, one-chunk-ahead weight prefetch, partials overlaid on the dead x tile) plus the only change that measured faster: the m=1 whole-x-row path now processes one full 128-k scale group per batch (8 k16 weight chunks in flight, unconditional per-batch fold) with 8 warps instead of 16. Extra template instantiations were removed because they raised register pressure for every path.",
+      "error": null,
+      "ms": 0.0450560004,
+      "speedup_vs_baseline": 18.160212070645642,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_17/attempt-1/source",
+      "source_hash": "b7f88a6f4f2e73769e72cfeeac78cc850909484c637f047ac7aa8883044ebc1b",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_17/attempt-1/build/kernel"
+    },
+    {
+      "round": 18,
+      "name": "round_18_missing-reuse+exposed-load-latency-synchronous-loads+bank-conflicts+uncoalesced-access+unvectorized-loads",
+      "strategies": [
+        "Missing reuse",
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Uncoalesced access",
+        "Unvectorized loads"
+      ],
+      "base_round": null,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Restored the exact round-11 block shape for m<=16 (BM16/BN32, 8 warps, 4-way k split, k-split partials in their own shared buffer instead of overlaid on the x tile) because that configuration measured 0.0502 ms at m=16 versus 0.0553-0.0563 ms for every 16-warp variant; kept the round-17 m>16 shape (BM32/BN64, 16 warps, 4-way k split, overlaid partials) at 0.0850 ms and the round-17 m=1 whole-x-row path with 8 in-flight weight chunks at 0.0451 ms.",
+      "error": null,
+      "ms": 0.0445600003,
+      "speedup_vs_baseline": 18.63544414820807,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_18/attempt-1/source",
+      "source_hash": "f0d10a17dbe29c3d01ba0f5df0a0eeb1b475ce0fb2d494280307c8ab70a06eaf",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261128T235257Z_w4a16_gemm_rlm_single_agent_20rounds/internal/rounds/round_18/attempt-1/build/kernel"
+    }
+  ],
+  "best": 18,
+  "round": 18,
+  "usage": {
+    "llm_calls": 109,
+    "gpu_invocations": 1100,
+    "cost_usd": 1.0123816500000002,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 6686.3227206870215,
+    "input_tokens": 7941972,
+    "output_tokens": 796151,
+    "reasoning_tokens": 679650,
+    "reasoning_tokens_reported_responses": 108,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "device": {
+    "sm_clock_khz": 2505000.0,
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "memory_bus_width_bits": 384.0,
+    "l2_cache_bytes": 100663296.0,
+    "blocks_per_sm_max": 24.0,
+    "registers_per_sm": 65536.0,
+    "registers_per_thread_max": 255.0,
+    "shared_memory_per_block_bytes": 49152.0,
+    "shared_memory_per_block_optin_bytes": 101376.0,
+    "shared_memory_per_sm_bytes": 102400.0,
+    "threads_per_block_max": 1024.0,
+    "threads_per_sm_max": 1536.0,
+    "memory_clock_khz": 10001000.0,
+    "sm_count": 142.0,
+    "warp_size": 32.0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 10 optimization rounds"
+}

@@ -1,0 +1,14 @@
+Done. `answer.json` is written.
+
+**Result: 5.45 ms → 0.0956 ms, 57.0× speedup vs the baseline (round 9 is the fastest round).**
+
+What got me there:
+
+1. **Repacking in the untimed `prepare_w4a16_sgemm_weights`** to `[word][col]` layout so the weight reads walk the contiguous dimension — this fixed the baseline's fatal uncoalesced strided access.
+2. **Shared-memory weight dequantisation once per block tile**, using a `__byte_perm` + 1024-bias trick that turns one packed word into 16 exact FP16 values in ~8 integer ops.
+3. **Register tiling** (4×8 FP32 tile, 64×64 block tile), which took the FP32 version to 27× — then profiling showed it was pinned by FFMA-issue and shared-wavefront limits.
+4. **Tensor cores** (WMMA m16n16k16, FP16 operands, FP32 accumate) with the per-128-k scale folded into the weights → 53.5×.
+5. **An exact FP16 hi/lo scale split** (`s = s_h + s_l`, with `s_h` keeping the top 8 mantissa bits, so both `(q-8)*s_h` and `(q-8)*s_l` are exact in FP16) — this was necessary because a single-pass FP16 scale missed one 1-ULP value under the checker's rounding rule.
+6. **512 threads / 16 warps, one fragment per warp** (occupancy 10 → 20 warps), plus **hoisted addresses and clamped, branch-free bounds** → 57×.
+
+The last round (cp.async x-tile + plain `__hmul2` scaling) came in slightly slower at 55.5×, so round 9 stays the best.

@@ -4,7 +4,6 @@
 #include <cuda_runtime.h>
 #include <cmath>
 
-// One 256-thread block per row; three streaming passes over each input row.
 __global__ void softmax_kernel(const float* input, float* output, int rows, int cols) {
     const int row = blockIdx.x;
     if (row >= rows) return;

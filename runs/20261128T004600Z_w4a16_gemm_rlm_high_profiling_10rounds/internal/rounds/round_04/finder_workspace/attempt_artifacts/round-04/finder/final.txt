@@ -1,0 +1,8 @@
+Notes on the choice (round 3 kernel, no profile available — NCU has no row for `w4a16_gemm_kernel` in rounds 1–3, so this is judged from source and from round-3 timings):
+
+- **Arithmetic:** 22.6 / 23.0 / 24.5 MB of unavoidable traffic ⇒ DRAM floors of 23.5 / 24.0 / 25.5 µs, but measured 43.8 / 46.1 / 89.1 µs (516 / 499 / 275 GB/s effective). m=1–16 is ~2× off the floor; m=64 adds ~1.7× dp4a work and doubles the time, so both memory and issue are open.
+- **Uncoalesced access (priority 1):** the repacked layout is `[word][4-col group][4 cols]`, so `w4_ld_w` addresses `pw + ((kk*nc + cg)*4)` — the 16 B accesses of the 32 lanes of a warp differ by 16 B in `cg` (contiguous), but successive `kk` (and successive prefetch steps) jump by `nc*16 = 44,032 B`. Consecutive words are scattered across DRAM pages, and the 3-deep rotating prefetch spreads 3 such streams. Repacking to `[group][4-col group][word][4 cols]` makes all 16 words of a group, and the whole 16-word × 8-lane group tile (4 KB), one contiguous region, so per-iteration weight addresses become one contiguous run per warp and per prefetch step.
+- **Exposed load latency (priority 2):** keep 2–3 stages of the (now contiguous) weight stream in flight plus the x double buffer, with the prefetch unrolled into the k-loop rather than 16 scalar `LDG.128` issued one per dp4a group.
+- **Unvectorized loads (priority 3):** after the layout fix, widen per-thread weight fetches (two/four consecutive `uint4` per prefetch step, `uint4` x loads), which cuts global-load instruction count and LSU pressure — relevant to the m=64 dp4a-bound case.
+
+Written `answer.json`: `{"base_round": 3, "strategies": ["Uncoalesced access", "Exposed load latency (synchronous loads)", "Unvectorized loads"]}`.

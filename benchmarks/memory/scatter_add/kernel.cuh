@@ -5,8 +5,6 @@
 
 constexpr int SA_DIM = 128;  // row width
 
-// One thread per grad element, one global float atomicAdd each. Reads are coalesced, but every contribution to a
-// hot row contends for the same 512 bytes of the table.
 __global__ void scatter_add_kernel(const float* __restrict__ grad, const int* __restrict__ index,
                                    float* __restrict__ table, long long n) {
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;

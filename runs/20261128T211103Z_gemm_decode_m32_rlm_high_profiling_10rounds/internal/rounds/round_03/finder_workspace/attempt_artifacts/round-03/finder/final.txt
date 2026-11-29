@@ -1,0 +1,10 @@
+**Base round: 1** (0.5409 ms, fastest correct; round 2's 16-warp/deeper-pipeline variant regressed to 0.5423 ms).
+
+**What the profiles say**
+- The kernel is already at the DRAM roofline: 470.3 MB read vs. a 469.8 MB compulsory B footprint, and `dram__cycles_active` = 96.5 % of elapsed → only ~3.5 % headroom, so the remaining wins are tail/skew effects, not traffic.
+- Dominant remaining defect: the **A path is uncoalesced**. `kernel.cuh:69` (the `tid < A_CHUNKS` A `cp.async`) shows 917,504 excessive L2 sectors (50 % over ideal, 2.75 M sectors for 2.1 M needed) and 1.26 M excessive shared wavefronts — a 2 B/thread footprint per stage where warps 0–3 do 3 copies and warps 4–7 do 2, so half the block idles and every one of the 256 barriers waits on the slowest warp.
+- Round 2's answer to that (16 warps, deeper pipeline) backfired: `stall:barrier` 28.2 → 62.3, `stall:mio_throttle` 7.8 → 41.5, occupancy doubled but DRAM% fell to 95.1 %.
+
+**Plan for this round** (base 1): re-lay the per-stage global→shared copy so every warp issues exactly one fully coalesced 16 B `cp.async` on B (rows split across warps, no float4-split halves), merge the small A slice into spare lanes of the same wave (fewer instructions, 128 B/sector, no `tid<128` skew), re-time commit/wait so `STAGES-1` tiles stay in flight with loads issued ahead of the mma sequence, and retune the tile/block shape (BN, warps, epilogue staging stride) so the 16 B-aligned padded tiles stay conflict-free for `ldmatrix`, the cp.async stores and the epilogue.
+
+`answer.json` written: `{"base_round": 1, "strategies": ["Uncoalesced access", "Producer-consumer conflicts", "Bank conflicts"]}`

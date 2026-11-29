@@ -1,0 +1,1 @@
+Same nnz-chunk design as round 1 (256 threads, 16 nonzeros per thread, smem product staging, atomic row accumulation). Adds L2 cache policies: x gathers use evict_last so the 67MB vector stays resident for random reuse, while col_idx, values and row_ptr stream with evict_first. Expected effect: higher L2 hit rate on x gathers, less DRAM traffic.

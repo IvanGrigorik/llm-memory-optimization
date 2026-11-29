@@ -1,0 +1,1 @@
+Builds on round 2 (0.574 ms). Adds streaming (evict-first) __ldcs loads for the packed weights, which are read exactly once, so they do not evict the shared x and scale data from L2/L1. Everything else (4 columns per warp, 8 warps per block, x staged in smem with one barrier per 1024-k pass, next-pass prefetch) is unchanged. Expected to recover a few percent of DRAM bandwidth.

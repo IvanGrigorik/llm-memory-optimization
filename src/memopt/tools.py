@@ -34,18 +34,28 @@ class RoundTools:
             raise ValueError(f"Round {number} has no profile because {reason}")
         return json.loads(path.read_text())
 
-    def read_kernel(self, round: int) -> str:
+    def _kernel_files(self, round: int) -> list[tuple[str, str]]:
         self.budget.check()
         entry = self._round(round)
         directory = self.store.round_dir(entry["name"]) / "kernel"
-        parts = []
+        files = []
         for name in self.state["spec"]["editable_paths"]:
             path = directory / name
             if not path.is_file():
                 raise ValueError(f"Round {round} produced no kernel code")
-            numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(path.read_text().splitlines(), 1))
+            files.append((name, path.read_text()))
+        return files
+
+    def read_kernel(self, round: int) -> str:
+        parts = []
+        for name, code in self._kernel_files(round):
+            numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(code.splitlines(), 1))
             parts.append(numbered if len(self.state["spec"]["editable_paths"]) == 1 else f"// file: {name}\n{numbered}")
         return "\n\n".join(parts)
+
+    def kernel_code(self, round: int) -> str:
+        """The round's kernel file exactly as written, for agents that edit it in Python."""
+        return self._kernel_files(round)[0][1]
 
     def read_profile(self, round: int) -> str:
         self.budget.check()

@@ -6,9 +6,8 @@
 
 constexpr int W4_GROUP = 128;  // weights per scale along k
 
-// One thread per output y[row][col]. qweight is [n][k/8] uint32, nibble j of word w holding weight k = 8w + j;
-// weight = (nibble - 8) * scales[col][k / 128]. Neighbouring threads read different weight rows (stride k/2 bytes),
-// so loads are uncoalesced, and each of the m rows of x re-reads the whole weight matrix.
+// qweight is [n][k/8] uint32, nibble j of word w holding weight k = 8w + j;
+// weight = (nibble - 8) * scales[col][k / 128].
 __global__ void w4a16_gemv_kernel(const __half* __restrict__ x, const unsigned int* __restrict__ qweight,
                                   const __half* __restrict__ scales, float* __restrict__ y, int n, int k) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x;

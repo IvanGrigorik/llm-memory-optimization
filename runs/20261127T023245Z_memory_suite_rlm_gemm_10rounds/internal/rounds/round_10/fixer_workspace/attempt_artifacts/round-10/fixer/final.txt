@@ -1,0 +1,7 @@
+Wrote `answer.json`. 
+
+Summary of the change: I reverted round 9's regressing single-pipeline inner loop back to round 8's proven `mma_kstep` form, then attacked the tile schedule itself for the three selected strategies:
+
+- **Producer-consumer conflicts**: the `cp.async.wait_group → __syncthreads → issue/commit next copy` handshake moved out of the tile boundary into the middle of the tile (between the two k16 steps). The wait is tightened to `wait_group(1)`, which then already guarantees tile *i+1* at that barrier, so the next tile's first k-step can run before the following barrier. I verified the group accounting over all 128 tiles and the stage-overwrite safety (stage written for tile *i+3* is the one last read at tile *i-1*, finished by every warp before tile *i*'s mid-tile barrier).
+- **Exposed load latency**: with no barrier at the tile boundary, the next tile's A `ldmatrix` issue straight after the previous tile's 32 mma and their shared latency hides behind queued tensor work; the wait and the six `cp.async` also drain behind step-0's mma.
+- **Missing reuse**: 128×256 tile, `GROUP_M=8` swizzle and the padding-free 16-B XOR swizzle kept (four 24 KB stages fit the 99 KB opt-in budget), so each A strip is reused 16× and each B strip 8× out of the 96 MB L2.

@@ -1,0 +1,11 @@
+I chose round 0 as the base and three strategies for round 6:
+
+**Base round 0.** Every round so far (1–5) failed at *correctness*, not at speed — all on indexing/alias bugs in the complex per-lane column/row mappings (cross-warp shared-tile aliasing, misaligned shared offsets, `int4`→half2 buffer overruns, warp-strided column de-swizzles), plus one compile error. None of them improved on the baseline, so the original simple kernel is still the only correct reference.
+
+**Strategies, in priority order** (all were previously attempted but never in a correct kernel, so the ideas are not refuted — only the implementations):
+
+1. **Missing reuse** — dominant cost: at m=1 the 86 MiB FP16 weight stream is read against a 8 KB x vector, so there is almost no reuse to begin with; every k-chunk of weights must be paged through registers once, and any attempt to amplify reuse (x rows in registers, larger m per block) must not multiply weight traffic. Key design point to keep weight traffic at its 22–86 MiB floor for every m: one block per 128 columns, lane `l` literally owning column `cb+l` (16 B aligned uint4 weight words, four half2 per word), x in registers and always broadcast via `__shfl_sync` — never per-lane columns, so there is no de-swizzle to get wrong.
+2. **Unvectorized loads** — per-thread 16 B windows for weights and 16 B `float4` x loads, plus 128-bit y stores (m=2 rows per lane in a 32-bit pair), wrapping all tails in trivial scalar loops so the tiny shapes (m=1 n=256 k=128) stay in bounds.
+3. **Uncoalesced access** — with `tid = column`, warp weight loads are naturally 512 B contiguous runs; the only hazard is the scale read (one per 16 weight words, shared by 8 columns) and lane-varying x addresses, to be resolved once into `float` registers or persisted in the packed layout rather than re-derived.
+
+Nothing from prepare-time precomputation beyond a straight reorder is required, keeping the untimed path trivial and the timed path verifiable.

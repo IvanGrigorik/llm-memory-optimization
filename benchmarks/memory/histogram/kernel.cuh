@@ -2,8 +2,6 @@
 #pragma once
 #include <cuda_runtime.h>
 
-// One thread per input element, one global atomicAdd per element. Every
-// increment of a popular bin contends for the same L2 address.
 __global__ void histogram_kernel(const int* __restrict__ data, unsigned int* __restrict__ hist, long long n) {
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) atomicAdd(&hist[data[i]], 1u);
