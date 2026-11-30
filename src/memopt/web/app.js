@@ -49,7 +49,7 @@ function render() {
     $('timeline').innerHTML=r.rounds.map(roundView).join('')+(r.rounds.length<2?'<p class="empty">No optimization rounds saved yet.</p>':'')+fold('Best saved · source and diff',files('best/'),'id="final"')+fold('Run context · configuration, hardware and usage',panel('Configuration',r.config)+panel('Benchmark contract',r.spec)+panel('Hardware',r.hardware)+panel('Usage',u));
     if(typeof renderKernelEvaluations==='function')renderKernelEvaluations();
   }
-  $('artifacts').innerHTML=fold('All saved artifacts', '<label for="artifact-filter">Filter file paths</label><input id="artifact-filter" class="artifact-search" type="search" placeholder="Source, logs, profiles…"><div class="file-list" id="file-list">'+files('')+'</div>');
+  $('artifacts').innerHTML=fold('All saved artifacts', '<label for="artifact-filter">Filter file paths</label><input id="artifact-filter" class="artifact-search" type="search" placeholder="Source, logs, profiles…"><div class="file-list" id="file-list">'+files('')+'</div>')+(r.files.some(f=>f.path==='learned_strategies.md')?fold('Strategies in the fastest kernel · listed by the agent after the last round','<div data-file="learned_strategies.md" data-binary="false"></div>','id="strategies"'):'');
 }
 // What Finder's read_profile(round) returns; other profiler files stay in "All saved artifacts".
 function profileView(r) {
