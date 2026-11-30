@@ -1,0 +1,1 @@
+Fixes the atomic flush: mma fragment elements 2,3 belong to row r0+8 (I had used r0+1). Otherwise the 142-block flat work list (one block per SM, 131072 units split evenly so all 142 SMs are busy instead of 128), 256x128 tile, 16 warps of 32x64, 2-stage cp.async, XOR-swizzled shared layout, float atomicAdd into a zeroed C.

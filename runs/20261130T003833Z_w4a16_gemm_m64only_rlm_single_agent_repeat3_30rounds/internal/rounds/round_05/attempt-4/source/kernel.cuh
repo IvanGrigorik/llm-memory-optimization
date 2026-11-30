@@ -1,0 +1,228 @@
+
+// W4A16 GEMM, v9: tensor cores (mma.sync.m16n8k16.row.col.f32.f16.f16.f32) with explicit
+// per-thread fragment loads from shared memory. Weights are dequantized on the fly into
+// shared FP16 in [n][k] order, x is staged as shared FP16 in [m][k] order. Warp tile 32x32
+// = 2 m16 x 4 n8 (32 fp32 accumulators), 4 warps/block -> 64x64 block tile, BK=32 stages
+// with pipelined global prefetch, split-K=4 with fp32 atomics, then a vectorized FP16 cast.
+#pragma once
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstddef>
+
+constexpr int W4_GROUP = 128;
+
+constexpr int BN     = 64;
+constexpr int BK     = 32;
+constexpr int NTHR   = 128;
+constexpr int SPLITK = 4;
+constexpr int SROW   = 40;   // halves per shared row (BK + 8 pad, keeps 16B alignment)
+constexpr int BPSM   = 6;
+
+__device__ __forceinline__ void mma16816(float c[4], const unsigned a[4], const unsigned b[2]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ unsigned h2u(const __half* p) {
+    return *reinterpret_cast<const unsigned*>(p);
+}
+
+__global__ void w4a16_repack_kernel(const unsigned int* __restrict__ q,
+                                    const __half* __restrict__ s,
+                                    unsigned int* __restrict__ pw,
+                                    __half* __restrict__ ps,
+                                    int n, int k) {
+    const int nw = k / 8;
+    const int ng = k / W4_GROUP;
+    const int nt = n * nw;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nt; i += gridDim.x * blockDim.x) {
+        const int col = i / nw, w = i - col * nw;
+        const int tile = col / BN, lane = col - tile * BN;
+        const size_t dst = ((size_t)tile * nw + w) * BN + lane;
+        if (dst < (size_t)n * nw) pw[dst] = q[i];
+    }
+    const int nt2 = n * ng;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nt2; i += gridDim.x * blockDim.x) {
+        const int col = i / ng, g = i - col * ng;
+        const int tile = col / BN, lane = col - tile * BN;
+        const size_t dst = ((size_t)tile * ng + g) * BN + lane;
+        if (dst < (size_t)n * ng) ps[dst] = s[i];
+    }
+}
+
+__global__ void __launch_bounds__(NTHR, BPSM)
+w4a16_gemm_kernel(const __half* __restrict__ x,
+                  const unsigned int* __restrict__ packed_w,
+                  const __half* __restrict__ packed_s,
+                  float* __restrict__ accbuf,
+                  int m, int n, int k) {
+    __shared__ __align__(16) __half sA[64][SROW];   // [m][k] fp16
+    __shared__ __align__(16) __half sB[64][SROW];   // [col][k] fp16, dequantized
+
+    const int tile = blockIdx.x;
+    const int sp   = blockIdx.y;
+    const int col0 = tile * BN;
+    const int nw   = k >> 3;
+    const int ng   = k / W4_GROUP;
+    const int kper = k / SPLITK;
+    const int kb0  = sp * kper;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rbase = (warp >> 1) * 32;
+    const int cbase = (warp & 1) * 32;
+
+    const int lr = lane >> 2;          // fragment row within an 8-row group
+    const int lc = 2 * (lane & 3);     // fragment column pair within an 8-col group
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
+
+    const int xrow   = tid & 63;
+    const int xchunk = tid >> 6;
+    const int wcol   = tid & 63;
+    const int wchunk = tid >> 6;
+    const bool wok   = (col0 + wcol) < n;
+    const int  xr    = xrow < m ? xrow : m - 1;
+
+    const unsigned int* pwp = packed_w + (size_t)tile * nw * BN + (size_t)(kb0 >> 3) * BN
+                              + 2 * wchunk * BN + wcol;
+    const __half* psp = packed_s + (size_t)tile * ng * BN + (kb0 / W4_GROUP) * BN + wcol;
+
+    uint4 rxa = *reinterpret_cast<const uint4*>(x + (size_t)xr * k + kb0 + 16 * xchunk);
+    unsigned int rw0 = pwp[0];
+    unsigned int rw1 = pwp[BN];
+    float rsc = wok ? __half2float(psp[0]) : 0.0f;
+
+    const int nstage = kper / BK;
+    for (int st = 0; st < nstage; ++st) {
+        __syncthreads();
+
+        *reinterpret_cast<uint4*>(&sA[xrow][16 * xchunk]) = rxa;
+
+        {
+            const float sc = rsc;
+            unsigned int o[8];
+            #pragma unroll
+            for (int wj = 0; wj < 2; ++wj) {
+                const unsigned int w = wj ? rw1 : rw0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int va = (int)((w >> (8 * j)) & 15u) - 8;
+                    const int vb = (int)((w >> (8 * j + 4)) & 15u) - 8;
+                    __half2 h = __floats2half2_rn((float)va * sc, (float)vb * sc);
+                    o[4 * wj + j] = *reinterpret_cast<unsigned int*>(&h);
+                }
+            }
+            uint4 v0 = make_uint4(o[0], o[1], o[2], o[3]);
+            uint4 v1 = make_uint4(o[4], o[5], o[6], o[7]);
+            *reinterpret_cast<uint4*>(&sB[wcol][16 * wchunk])     = v0;
+            *reinterpret_cast<uint4*>(&sB[wcol][16 * wchunk + 8]) = v1;
+        }
+
+        __syncthreads();
+
+        if (st + 1 < nstage) {
+            pwp += 4 * BN;
+            rw0 = pwp[0];
+            rw1 = pwp[BN];
+            rxa = *reinterpret_cast<const uint4*>(x + (size_t)xr * k + kb0 + (st + 1) * BK + 16 * xchunk);
+            if (((st + 1) & 3) == 0) psp += BN;
+            rsc = wok ? __half2float(psp[0]) : 0.0f;
+        }
+
+        #pragma unroll
+        for (int ks = 0; ks < BK; ks += 16) {
+            const int kc = lc + ks;
+            unsigned int fb[4][2];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int bnr = cbase + 8 * nt + lr;
+                fb[nt][0] = h2u(&sB[bnr][kc]);
+                fb[nt][1] = h2u(&sB[bnr][kc + 8]);
+            }
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int ar0 = rbase + 16 * mt + lr;
+                unsigned int fa[4];
+                fa[0] = h2u(&sA[ar0][kc]);
+                fa[1] = h2u(&sA[ar0 + 8][kc]);
+                fa[2] = h2u(&sA[ar0][kc + 8]);
+                fa[3] = h2u(&sA[ar0 + 8][kc + 8]);
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                    mma16816(acc[mt][nt], fa, fb[nt]);
+            }
+        }
+    }
+
+    const int er = rbase + lr;
+    const int ec = cbase + lc;
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int r0 = er + 16 * mt;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int c = col0 + ec + 8 * nt;
+            if (c < n) {
+                if (r0 < m) {
+                    atomicAdd(accbuf + (size_t)r0 * n + c, acc[mt][nt][0]);
+                    atomicAdd(accbuf + (size_t)r0 * n + c + 1, acc[mt][nt][1]);
+                }
+                if (r0 + 8 < m) {
+                    atomicAdd(accbuf + (size_t)(r0 + 8) * n + c, acc[mt][nt][2]);
+                    atomicAdd(accbuf + (size_t)(r0 + 8) * n + c + 1, acc[mt][nt][3]);
+                }
+            }
+        }
+    }
+}
+
+__global__ void w4a16_cast_kernel(const float* __restrict__ a, __half* __restrict__ y, int total) {
+    const int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base + 4 <= total) {
+        const float4 v = *reinterpret_cast<const float4*>(a + base);
+        *reinterpret_cast<__half2*>(y + base)     = __floats2half2_rn(v.x, v.y);
+        *reinterpret_cast<__half2*>(y + base + 2) = __floats2half2_rn(v.z, v.w);
+    } else {
+        for (int i = base; i < total; ++i) y[i] = __float2half_rn(a[i]);
+    }
+}
+
+static float* g_acc = nullptr;
+static size_t g_acc_cap = 0;
+
+inline void prepare_w4a16_weights(const unsigned int* qweight, const __half* scales, unsigned int* packed_w,
+                                  __half* packed_s, int n, int k, cudaStream_t stream) {
+    const int nw = k / 8;
+    const int total = n * nw;
+    const int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    if (blocks > 4096) blocks = 4096;
+    if (blocks < 1) blocks = 1;
+    w4a16_repack_kernel<<<blocks, threads, 0, stream>>>(qweight, scales, packed_w, packed_s, n, k);
+}
+
+inline void launch_w4a16_gemm(const __half* x, const unsigned int* packed_w, const __half* packed_s, __half* y, int m,
+                              int n, int k, cudaStream_t stream) {
+    const size_t need = (size_t)m * n * sizeof(float);
+    if (need > g_acc_cap) {
+        if (g_acc) cudaFree(g_acc);
+        cudaMalloc(&g_acc, need);
+        g_acc_cap = need;
+    }
+    cudaMemsetAsync(g_acc, 0, need, stream);
+    const dim3 grid((n + BN - 1) / BN, SPLITK);
+    w4a16_gemm_kernel<<<grid, NTHR, 0, stream>>>(x, packed_w, packed_s, g_acc, m, n, k);
+    const int total = m * n;
+    const int threads = 256;
+    const int blocks = (total + threads * 4 - 1) / (threads * 4);
+    w4a16_cast_kernel<<<blocks, threads, 0, stream>>>(g_acc, y, total);
+}

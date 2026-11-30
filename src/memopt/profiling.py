@@ -247,7 +247,9 @@ def _raw_page(text: str, kernel: str) -> dict[str, dict]:
         if not kernel_name and not row[header.index("ID")].strip():
             units = {i: row[i].strip() for i, _ in names}
             continue
-        if kernel_name.split("(", 1)[0] != kernel:
+        # A templated kernel is listed as "void name<args>(params)"; keep only the function's own name.
+        base = re.sub(r"<.*$", "", kernel_name.split("(", 1)[0]).split()
+        if not base or base[-1] != kernel:
             continue
         metrics = {}
         for i, name in names:

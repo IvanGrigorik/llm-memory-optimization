@@ -1,0 +1,22 @@
+
+STOP: go back to round 4 as the base. Round 5 (k-split into two 256-thread halves) is 0.13 ms, i.e. 1.6x SLOWER than round 4's 0.0829 ms, even though it doubled the warps in flight: only 11.2% of scheduler cycles now have an eligible warp, warp cycles per issued instruction rose 18.1 -> 35.8, and the barrier stall plus the immediate `cp.async.wait_group 0` in front of the half barrier serialised everything. Do not continue with the k-split, named barriers, or the `red` combine buffer.
+
+ROUND 4 STATE: correct, 0.0829 ms, 71.7 us. Achieved occupancy 18.0 warps/SM with Block Limit Registers = 3, Block Limit Shared Mem = 3, Block Limit Warps = 6, and 72 registers per thread. Grid 344 blocks / 142 SMs = 2.42 blocks per SM, so with 3 blocks allowed the machine is fully subscribed and 24 warps/SM is reachable - but shared memory (28.2 KB, KC=128) and registers (72) are what pin us at 3 blocks and 18 achieved warps. The stalls (mio_throttle 33%, barrier 16%, long_scoreboard 13%) are latency-hiding failures; more resident warps directly attack them.
+
+THE ONE CHANGE THAT MATTERS: raise the resident blocks per SM from 3 to 5 by getting shared memory down to 16.6 KB/block and registers down to 51/thread. That gives 40 warps/SM instead of 24, with the same instruction stream per warp and the same DRAM traffic (each weight still read exactly once).
+
+Concretely, edit round 4 (keep its 256-thread block, 2 n-tiles per warp, one ldmatrix.x4 for A and one for B per k16 step, zero-C `mma_init` on the first chunk of each 128-k group, the byte_perm `deq`, the fp32 group scale fold, the epilogue, prepare_w4a16_weights, the fallback, and the literal name `w4a16_gemm_kernel`):
+
+1) KC = 64 instead of 128 (half a scale group; the group flush happens when (kc & 1), with group index g = kc >> 1 - exactly the round-2/3 scheme, and `mma_init` on even kc, `mma_acc` on odd kc). Shared becomes `__align__(16) __half sA[64][72]` (9216 B) + `__align__(16) __half sB[32][72]` (4608 B) + `__half ss[32][33]` (2112 B) = 15.6 KB, i.e. 6 blocks fit by shared memory (6 x 16.6 KB = 99.6 KB).
+   Staging per chunk with 256 threads: x = 2 x 16 B per thread (e = t + 256*i, row = e>>3, part = e & 7, from x + row*k + k0 + part*8 into &sA[row][part*8]); weights = exactly one uint32 per thread (col = t & 31, q = t >> 5, word = packed_w[(col0+col)*kwords + (k0>>3) + q], one uint4 store to &sB[col][8*q]).
+
+2) REGISTERS <= 51: put `__launch_bounds__(256, 5)` on the kernel. To actually reach 51, (a) drop the fragment double buffering - single-buffer `fa[4]` and `fb[4]` and keep only the register prefetch of the next chunk's ONE weight word `pw` (1 register); (b) move the x tile to `cp.async.cg.shared.global` so its 2 x 16 B never occupy registers: issue the two `cp.async.cg` (pass src-size 0 to zero-fill rows >= m), then `cp.async.commit_group;` and `cp.async.wait_group 0;` immediately before the single `__syncthreads()` at the end of the staging phase; (c) hoist all shared addresses to `unsigned` byte offsets computed once outside the k loop (as round 5 does with `__cvta_generic_to_shared`) and advance them with `+=`; (d) compute the four scale values from `ss` with two 32-bit loads (`__half2`) instead of four 16-bit loads.
+   If the compiler reports more than 51 registers, drop the weight prefetch before dropping anything else; if it reports local-memory spills, stop and report - do not accept spills.
+
+3) Keep the block-wide `__syncthreads()` (one per chunk) - do NOT use named barriers; with 5 resident blocks the barrier is covered by other blocks. Order inside the chunk: `__syncthreads()`; issue cp.async for x; dequantize the prefetched weight word and store it to sB; prefetch the next word; `cp.async.wait_group 0`; `__syncthreads()`; then the 4 k16 steps (ldmatrix A, ldmatrix B, 2 mma each).
+
+4) Optional stretch, only if the build already reports <= 42 registers per thread: try `__launch_bounds__(256, 6)` (6 blocks x 256 = 1536 threads = the SM's thread limit, shared 99.6 KB). If it spills or is slower, revert to 5.
+
+NUMERICS: unchanged - sB holds the exact integer (q-8) in FP16, tmp[] accumulates one 128-k group in fp32, acc += tmp*scale in fp32, one final __float2half_rn per output. Never fold the scale into the FP16 weight (that is what failed the first round-2 submission).
+
+CHECK BEFORE FINISHING: Registers Per Thread <= 51, Local Memory Spilling Requests = 0, Block Limit Registers >= 5 and Block Limit Shared Mem >= 5, achieved occupancy >= 30 warps/SM, dram__bytes_read.sum still ~23.8 MB. Expected 71.7 us -> 45-55 us.

@@ -66,10 +66,12 @@ def validate_config(config: dict) -> dict:
     if config.get("mode") not in ("source_only", "profiler_guided"):
         raise ValueError("mode must be source_only or profiler_guided")
     method = config.get("method", "two_agent")
-    if method not in ("two_agent", "single_agent"):
-        raise ValueError("method must be two_agent (Finder and Fixer) or single_agent")
-    if config.get("sanitizer", "required") not in ("required", "off"):
-        raise ValueError("sanitizer must be required or off")
+    if method not in ("two_agent", "single_agent", "cudaforge"):
+        raise ValueError("method must be two_agent (Finder and Fixer), single_agent or cudaforge")
+    if method == "cudaforge" and ((config.get("rlm") or {}).get("enabled") or config.get("mode") != "profiler_guided"):
+        raise ValueError("method cudaforge needs mode profiler_guided and no rlm")
+    if config.get("sanitizer", "required") not in ("required", "memcheck", "off"):
+        raise ValueError("sanitizer must be required, memcheck or off")
     if not re.fullmatch(r"sm_[0-9]+", str(config.get("cuda_arch", ""))):
         raise ValueError("cuda_arch must have the form sm_80")
     integers = ("max_rounds", "max_llm_calls", "max_gpu_invocations")
@@ -89,6 +91,14 @@ def validate_config(config: dict) -> dict:
     if not isinstance(rlm, dict) or type(rlm.get("enabled", False)) is not bool:
         raise ValueError("rlm.enabled must be a boolean")
     if rlm.get("enabled"):
+        if type(rlm.get("persistent_finder", False)) is not bool:
+            raise ValueError("rlm.persistent_finder must be a boolean")
+        if rlm.get("persistent_finder") and method != "two_agent":
+            raise ValueError("rlm.persistent_finder needs method two_agent")
+        if type(rlm.get("report_strategies", False)) is not bool:
+            raise ValueError("rlm.report_strategies must be a boolean")
+        if rlm.get("report_strategies") and method == "two_agent" and not rlm.get("persistent_finder"):
+            raise ValueError("rlm.report_strategies needs method single_agent or rlm.persistent_finder")
         if method == "single_agent" and not show_catalog(config):
             raise ValueError("rlm.enabled with method single_agent needs strategy_guidance.show_catalog: true")
         if not isinstance(rlm.get("kernel_python"), str) or not rlm["kernel_python"].strip():

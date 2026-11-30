@@ -1,0 +1,1 @@
+Same barrier-free streaming GEMV, but 512 threads (16 warps) per block instead of 256 at the 256-column tile: 32 threads cover a 512-B row segment and 16 k-lanes run in parallel, so each SM hosts twice as many independent load streams while every thread keeps 8 16-B __ldcs loads in flight. Goal: push DRAM active cycles from 97% towards 100%.

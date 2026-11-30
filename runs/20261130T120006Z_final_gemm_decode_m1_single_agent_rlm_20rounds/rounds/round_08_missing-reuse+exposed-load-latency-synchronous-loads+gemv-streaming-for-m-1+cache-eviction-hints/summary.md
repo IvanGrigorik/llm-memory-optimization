@@ -1,0 +1,1 @@
+Longer DRAM runs per block: 512-column tiles mean each block reads a 1024-B contiguous piece of every B row (twice round 6's run length), 56 blocks of 1024 threads so each of the 56 SMs still hosts 32 warps with 8 in-flight 16-B __ldcs loads each. Tests whether DRAM row locality, not request count, is the last limiter at 97.3% DRAM active.

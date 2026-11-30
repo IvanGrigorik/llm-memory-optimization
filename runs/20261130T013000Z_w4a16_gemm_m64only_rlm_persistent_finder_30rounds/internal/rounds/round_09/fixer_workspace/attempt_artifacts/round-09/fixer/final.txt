@@ -1,0 +1,9 @@
+Only the comment mentions cp.async; the code has none. `answer.json` is written with the full kernel and summary.
+
+**Round 9 kernel written** (builds on round 7, one mechanism swapped):
+
+- **x staging back to register-prefetch LDG + STS** (round 6's `fetch()`/`publish()`); no `cp.async`, no `wait_group`, no commit groups.
+- Per chunk (KC = 128, single-buffered shared, two barriers): `__syncthreads()` → `publish()` (4× `STS.128` of x + 2× `STS.128` of `deq(pw)`) → `__syncthreads()` → `fetch()` (4× `LDG.128` x + 2× `LDG.32` weights, all issued before any use, addresses advanced with `+=`) → the fully unrolled 8-step `ldmatrix.x4` + 16 `mma` sequence → fp32 `acc += tmp * ss`.
+- Kept from round 7: named `a/na`, `b/nb` fragment sets, conflict-free staging maps (`xpart = lane&7` with the +64-half unit; `wcol = t>>3`, `wq = t&7` at `8*wq` and `8*wq+64`), strides 136, `byte_perm` + `sub.rn.f16x2` dequant, `mma_init`, epilogue, prepare/fallback, grid n/32, 256 threads, `__launch_bounds__(256,3)`.
+- New: scales as `ss[33][34]` indexed `[group][column]`, so a lane fetches its two adjacent scales with one LDS.64 (29.9 KB shared → 3 blocks/SM).
+- Deviations: last chunk peeled out of the loop instead of the clamped `onext` refetch (no branch, no redundant global read), and rows ≥ m publish the clamped duplicate row unconditionally rather than predicating the STS (their outputs are dropped by the epilogue guards).

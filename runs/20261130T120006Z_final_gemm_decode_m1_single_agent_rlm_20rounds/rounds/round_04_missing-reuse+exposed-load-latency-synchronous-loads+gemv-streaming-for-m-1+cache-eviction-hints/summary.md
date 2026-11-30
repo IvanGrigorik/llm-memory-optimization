@@ -1,0 +1,1 @@
+Kept the barrier-free streaming GEMV design but widened the per-block column tile from 64 to 128 (256 B contiguous per k-row instead of 128 B) so the memory controller sees longer runs per DRAM row; 224 blocks of 256 threads, 16 k-lanes with 8 consecutive rows each (8 16-B __ldcs loads in flight per thread), A read per-thread via __ldg and served from L1.

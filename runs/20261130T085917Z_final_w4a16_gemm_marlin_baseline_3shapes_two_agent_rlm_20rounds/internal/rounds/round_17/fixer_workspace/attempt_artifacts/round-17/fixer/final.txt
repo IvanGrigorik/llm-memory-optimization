@@ -1,0 +1,9 @@
+Repaired kernel written to `answer.json`.
+
+**Root cause of the failure:** the round-7 B repack stores weights as contiguous **128-column strips**, but a `thread_n = 256` tile spans **two** strips. The old addressing (inherited from the single-strip `thread_n = 128` layout) read one contiguous run, so half of every B tile came from the wrong weights — hence garbage on all m>16 shapes (m1/m16 were fine).
+
+**Fix:** B addressing is now strip-aware. For shared write slot `s = 256*i + tid`, the global offset is `h*(4*k) + ii*64 + o` with strip `h = (s % b_sh_stride)/64`, row group `ii = s / b_sh_stride`, offset `o = s % 64`; `b_gl_rd_delta_o = thread_k_blocks*64` advances one k tile and the block base is `slice_col*(b_sh_stage*k_tiles)`.
+
+**Verified before submitting:** the 512 slots map to exactly the expected distinct global offsets, and for `thread_n_blocks == 8` the new formula is algebraically identical to round 16's (checked numerically over `slice_col`, `slice_row` and every slot) — so the m≤16 path is unchanged in behaviour. A-side warp decomposition, scale indices and reduce bounds were re-derived and hold for `(4,16,4,8)`.
+
+Strategy kept: `thread_k=64/thread_n=256`, 43 blocks for n=11008, 6 stages (even — one scale group spans 2 pipes), 76,800/89,088/101,376 B for `(2/3/4,16,4,8)`, `red_off = 1` (2-way reduce, 3 barriers).

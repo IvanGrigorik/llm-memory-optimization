@@ -1,0 +1,27 @@
+BASE: round 7 (0.5313 ms). Rounds 5-9 measured 0.5320 / 0.5309 / 0.5313 / 0.5324 / 0.5314 ms - identical within noise - and their profiles say why: dram__bytes_read = 96.5-96.6 % of peak sustained, dram__cycles_active = 97.0-97.1 % of elapsed, ideal sectors, and neither extra warps (round 8), a cheaper A broadcast (round 7) nor a double-buffered pipeline (round 9) changed anything (round 9 pushed mio_throttle down to 1.95 and long_scoreboard up to 123 with no gain). So the request supply is settled and 880 GB/s is the DRAM wall. The kernel's remaining 15.9 us of DRAM idle time is all that is left, and part of it is a structural bubble this round removes: EVERY block starts by copying the whole 16 KB A row from global into shared and then calls `__syncthreads()` before it can consume its first B load, and it ends with two barriers plus a non-streaming C store. Remove both bubbles.
+
+CHANGE 1 - no A staging, no pre-loop barrier (A read from L1 instead of shared):
+- Delete the `sA` staging loop (`for (int p = 0; p < APASS; ++p) ...`) and delete the `__syncthreads()` that follows it. The first B loads and the first A reads then start at cycle 0 with no barrier at all.
+- Read A directly from global with the read-only path, using round 7's consecutive-row mapping so one iteration needs only one 16 B vector: keep UNROLL = 16, KGRP = 16, ASTEP = KGRP*UNROLL = 256, NCHUNK = 32, and group g of chunk j owns rows [256*j + 16*g, +16):
+  ```
+  const int arow = ASTEP * j + 16 * g;                       // 16 consecutive halves = 32 B
+  const int4 av0 = __ldg(reinterpret_cast<const int4*>(A + arow));
+  const int4 av1 = __ldg(reinterpret_cast<const int4*>(A + arow + 8));
+  ```
+  `A` is `const __half* __restrict__`, `arow` is a multiple of 16 halves = 32 B, so both loads are 16 B aligned. A is only 16 KB, so after the first block these are L1 hits (128 lines); all 16 warps of a block read different 16 B pieces of the same 16 KB, so L1 serves them. This replaces 2 x `LDS.128` with 2 x `LDG.E.CONSTANT.128` per iteration and removes the shared A buffer from the prologue.
+- `sA` must STILL be declared as `__shared__ __align__(16) __half sA[K]` (16 KB) but used ONLY as the epilogue reduce buffer (16 x 256 FP32 = 16384 B = exactly its size). Nothing writes it before the epilogue, so the first `__syncthreads()` of the kernel is the one just before the reduce buffer is filled.
+
+CHANGE 2 - streaming C store:
+- In the epilogue replace `C[n0 + threadIdx.x] = sum;` with `__stcs(&C[n0 + threadIdx.x], sum);` (evict-first / write-streaming). C is 112 KB, written once and never re-read by this kernel; it must not allocate L2 lines over the streaming B traffic.
+
+CHANGE 3 - prologue order: issue the first `int4 v0[UNROLL]` (16 `__ldcs` B loads) as the very FIRST instructions of the kernel (before any A read), so DRAM is busy from the first instruction; then enter the k loop directly. No barrier, no staging.
+
+KEEP EXACTLY AS IN ROUND 7: BN = 256, NB = N/BN = 112 blocks (grid 112, one block per SM), THREADS = 512, VEC = 8, NSLOT = 32 (`s = threadIdx.x % 32`), KGRP = 16 (`g = threadIdx.x / 32`), KC = 512 k rows per thread, `__launch_bounds__(512)` with no min-blocks, `bp = B + (std::size_t)(16 * g) * N + (n0 + s * VEC)` with `bp += (std::size_t)ASTEP * N` per iteration and `__ldcs` on every one of the 16 B loads (the SASS must show exactly 16 `LDG.E.EF.128` per iteration, one per 16 B), `int4` as the load type (never a struct of `__half2`), `accum8(Acc8&, float, const int4&)` with `__half22float2` + 8 FP32 `fmaf`, no `__syncthreads()` inside the k loop, the in-block split-K epilogue (two `float4` stores per thread into `red`, `__syncthreads()`, then `if (threadIdx.x < BN)` sums `red[q*BN + threadIdx.x]` for q = 0..15), `__restrict__` pointers, the literal kernel name `gemm_kernel`, and `launch_gemm(const __half* A, const __half* B, float* C, cudaStream_t stream)` launching `gemm_kernel<<<NB, THREADS, 0, stream>>>(A, B, C)`. No static or `__device__` state, no second kernel, no DRAM partials, no value-dependent branching, no input mutation.
+
+WHY IT COULD WIN: it deletes one block-wide barrier and a 16 KB copy from the front of every block, so all 112 blocks begin streaming B at cycle 0, and it removes C's L2 write-allocate. Expected gain is small (the DRAM bus is already 97 % active; the theoretical ceiling is 518 us = +2.5 %) but it is the only structural bubble left. If it is not faster than 0.5309 ms, say so plainly in the summary - that result would settle the kernel at the DRAM wall and the next round would revert to round 6/7 unchanged.
+
+PITFALLS:
+- Do NOT read A through the generic pointer without `__ldg`/`const __restrict__`, and do not reload A inside the inner accumulate loop more than the two vectors per iteration described above.
+- Do not delete the `sA` declaration: the epilogue still needs the 16 KB reduce buffer. Do not move the first `__syncthreads()` earlier.
+- Coverage must stay exact: 16 groups x 16 rows = 256 rows per chunk x 32 chunks = 8192 = K; `A + arow + 8` stays inside A for every (j, g); each thread still covers 512 k rows.
+- Report in your summary: registers per thread, spill or not, the per-iteration SASS counts of `LDG.E.EF.128` and of the A loads, plus dram__bytes_read.pct_of_peak_sustained_elapsed, dram__cycles_active and the barrier stall ratio.

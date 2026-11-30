@@ -1,0 +1,162 @@
+{
+  "benchmark": "gemm_splitk_k256k",
+  "fastest_round": {
+    "round": 7,
+    "ms": 2.960895895,
+    "speedup_vs_baseline": 13.12657843378853
+  },
+  "written_by": "finder",
+  "catalog": [
+    "Uncoalesced access",
+    "Bank conflicts",
+    "Unvectorized loads",
+    "Over-wide data types",
+    "Producer-consumer conflicts",
+    "Missing reuse",
+    "Exposed load latency (synchronous loads)",
+    "Unfused kernels (intermediate round-trips DRAM)",
+    "Global atomics and cross-block exchange"
+  ],
+  "strategies": [
+    {
+      "name": "Two-stage cp.async pipeline, load before compute",
+      "profiling_signature": "Round 0 (38.83 ms): smsp__inst_executed_op_ldgsts.sum = 0, stall:long_scoreboard 13.79 warps per issued instruction, tensor pipe 3.58 % of peak, DRAM 3 %; the global->shared copies were synchronous stores followed by __syncthreads.",
+      "fix": "Every k-tile is copied with cp.async.cg (16 B per thread) into a double-buffered shared tile; per iteration the kernel does cp_wait<0>(), one __syncthreads(), issues the next tile's copies, cp_commit(), and only then computes, so the copies of tile kt+1 overlap the whole compute of tile kt.",
+      "why_it_helps": "The copy latency is hidden behind the MMA of the previous tile instead of stalling the warp on a scoreboard; the barrier also doubles as the proof that the stage being refilled is free, so only one barrier per k-tile is needed.",
+      "catalog_entry": "Exposed load latency (synchronous loads)",
+      "introduced_in_round": 1,
+      "in_catalog": true,
+      "introduced_round_result": {
+        "round": 1,
+        "ms": 6.645120145,
+        "speedup_vs_baseline": 5.854037654875238
+      }
+    },
+    {
+      "name": "128x256 tile with split-K=4",
+      "profiling_signature": "Round 2 (6.646 ms): 12.9 GB of L2 reads for a 1.07 GB unique footprint (lts__t_sectors_srcunit_tex_op_read 604 M sectors), lts__throughput 60 % of peak, DRAM only 41.9 %, L2 hit 88.6 % \u2014 the kernel was L2-traffic bound, at 16 B of L2 traffic per MAC.",
+      "fix": "Block tile 128x256x64 (grid 4x8) so each A tile is reused by 4 column blocks and each B tile by 8 row blocks, with the k-range split 4 ways (kbase = blockIdx.z*65536) so 128 blocks still fill 142 SMs in one wave; L2 traffic falls to 12 B/MAC and total L2 reads to 6.0 GB.",
+      "why_it_helps": "A larger tile raises the arithmetic intensity per byte fetched from L2/DRAM, and split-K keeps every SM busy so the extra tile size is not paid for with idle SMs or a larger reuse window.",
+      "catalog_entry": "Missing reuse",
+      "introduced_in_round": 3,
+      "in_catalog": true,
+      "introduced_round_result": {
+        "round": 3,
+        "ms": 5.18998408,
+        "speedup_vs_baseline": 7.487057994983291
+      }
+    },
+    {
+      "name": "Chunk-major unpadded A with ldm=16",
+      "profiling_signature": "With a padded A tile the 128x256x64 tile needed more than the 101376 B shared-memory limit (A padded at BK+8 would be 9216 halves per stage), which forced the smaller BK=32 tile (round 5: 5.828 ms, tensor pipe 68.3 %, 19.6 MB of spill traffic); padded A also cost 20-way bank conflicts in round 0 (1.07e9 conflicts).",
+      "fix": "A is stored in shared memory chunk-major, unpadded: element (row, col) of the k-tile lives at ((col>>4)*BM + row)*16 + (col&15), so a 16-column k-slice is 128 contiguous rows of 16 halves and an A fragment is a single ldmatrix with ldm = 16 (A_STAGE = 8192 halves instead of 9216).",
+      "why_it_helps": "Dropping A's padding saves 2 KB per stage, which is exactly what lets BK=64 and the 128x256 tile fit in 100352 B, halving the barrier count; the 16-half stride gives conflict-free ldmatrix reads (8 rows x 32 B covering all 32 banks).",
+      "catalog_entry": "Bank conflicts",
+      "introduced_in_round": 6,
+      "in_catalog": true,
+      "introduced_round_result": {
+        "round": 6,
+        "ms": 4.413936140000001,
+        "speedup_vs_baseline": 8.801214679558097
+      }
+    },
+    {
+      "name": "BK=64 with two stages (one barrier per 64-wide tile)",
+      "profiling_signature": "Round 4 (5.111 ms): stall:barrier 3.32 and stall:wait 2.64 per issued instruction, i.e. 13.6 % + 10.8 % of warp cycles, with 2048 block-wide __syncthreads per block at BK=32 and tensor pipe 70.1 %.",
+      "fix": "BK = 64 with STAGES = 2: 1024 k-tiles per block instead of 2048, four kk steps of 16 per tile, one cp_wait + one __syncthreads + one commit per tile, and the refill issued before the compute so the second stage needs no third buffer.",
+      "why_it_helps": "Halving the number of block-wide barriers and doubling the MMA work between them removes the barrier/wait overhead that was keeping the tensor pipe idle a third of the time, without spending shared memory on a third stage.",
+      "catalog_entry": "Producer-consumer conflicts",
+      "introduced_in_round": 6,
+      "in_catalog": true,
+      "introduced_round_result": {
+        "round": 6,
+        "ms": 4.413936140000001,
+        "speedup_vs_baseline": 8.801214679558097
+      }
+    },
+    {
+      "name": "32x64 warp tiles (four accumulator groups per warp)",
+      "profiling_signature": "Round 2 (6.646 ms): 4 ldmatrix per 4 HMMA per kk step (1.0 ldmatrix/HMMA), 0.0625 B of shared reads per MAC, shared wavefronts 201 M against an LSU at 24 % of peak, and only 2 warps per scheduler.",
+      "fix": "Each of the 16 warps owns a 32x64 output tile: 2 A fragments (rows wm*32+0/16) and 4 B fragments (columns wn*64+j*16), 8 HMMA per kk step fed by 6 ldmatrix, 64 accumulator registers per thread.",
+      "why_it_helps": "Widening the warp tile amortises each ldmatrix over twice as many MMA (0.75 instead of 1.0 per HMMA) and cuts shared-read bytes per MAC to 0.047, so the shared pipe stops competing with the tensor pipe.",
+      "catalog_entry": "new",
+      "introduced_in_round": 3,
+      "in_catalog": false,
+      "introduced_round_result": {
+        "round": 3,
+        "ms": 5.18998408,
+        "speedup_vs_baseline": 7.487057994983291
+      }
+    },
+    {
+      "name": "Single-buffered fragments with bf recycling (no prefetch)",
+      "profiling_signature": "Round 6 (4.414 ms): 128 registers per thread with 12.61 MB of local-memory traffic (L2 Theoretical Sectors Local 29.4 M on the mma line, 12.6 M on ld_a), stall:long_scoreboard 8.31 per issued instruction, tensor pipe 61 %.",
+      "fix": "Drop the A double buffer and the cross-k prefetch: a[2] is loaded at the top of each kk step, bf[4] is refilled immediately after its last use inside the j loop, giving 96 fragment registers (16 + 16 + 64) and no spilled address state.",
+      "why_it_helps": "Freed registers let ptxas keep the hoisted copy and fragment addresses in registers instead of local memory, removing the reload stalls; recycling bf right after its last use still spreads the next step's B loads across the current step's 8 MMA.",
+      "catalog_entry": "new",
+      "introduced_in_round": 7,
+      "in_catalog": false,
+      "introduced_round_result": {
+        "round": 7,
+        "ms": 2.960895895,
+        "speedup_vs_baseline": 13.12657843378853
+      }
+    },
+    {
+      "name": "Padded B rows (LDB = 264)",
+      "profiling_signature": "Round 0 (38.83 ms): l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum = 1.07e9 (20-way on average) and the ncu rule \"Shared Memory Conflicts\" estimated 11 % speedup; shared wavefronts were 1.61e9 against 0.54e9 ideal.",
+      "fix": "The B tile keeps an 8-half pad per row (LDB = BN + 8 = 264 halves = 528 B), so the row stride is 4 mod 32 words; A gets its conflict-free layout from the chunk-major form instead of padding.",
+      "why_it_helps": "A row stride that is coprime-ish with the 32 banks makes a column-wise ldmatrix touch 32 different banks, so one wavefront serves the whole warp instead of 20.",
+      "catalog_entry": "Bank conflicts",
+      "introduced_in_round": 1,
+      "in_catalog": true,
+      "introduced_round_result": {
+        "round": 1,
+        "ms": 6.645120145,
+        "speedup_vs_baseline": 5.854037654875238
+      }
+    },
+    {
+      "name": "Split-K reduction through the dead pipeline buffer",
+      "profiling_signature": "Round 1 (6.645 ms) had no split-K and only 64 tiles for 142 SMs (ncu: grid too small, 0.9 waves, SMs idle); a naive split-K would have needed partials in DRAM plus a second kernel (arithmetic intensity < 1 FLOP/B for the reduction pass).",
+      "fix": "After the last k-tile the pipeline buffer is reused as a float[128][128] staging tile; each warp stores its accumulator fragments with ldm=128 and the block reduces its two 128-column halves with coalesced global atomicAdd into C, while launch_gemm issues cudaMemsetAsync(C,0,M*N*4,stream) in the same stream on every call.",
+      "why_it_helps": "The 4 split-K contributions are combined inside the kernel with 100 KB of shared memory as the staging area, so no partial sums and no second kernel ever touch DRAM, and the atomics are fully coalesced (one per element per block).",
+      "catalog_entry": "Global atomics and cross-block exchange",
+      "introduced_in_round": 2,
+      "in_catalog": true,
+      "introduced_round_result": {
+        "round": 2,
+        "ms": 6.64576006,
+        "speedup_vs_baseline": 5.844310853738525
+      }
+    },
+    {
+      "name": "Hoisted copy state with compile-time stage immediates",
+      "profiling_signature": "Round 3 (5.19 ms): 29.3 M instructions on __cvta_generic_to_shared, 21.0 M on the stage pointer helper, 25.2 M on the per-tile copy bookkeeping and 12.6 M each on the cur/nxt rotations \u2014 37 % of all issued instructions were address arithmetic.",
+      "fix": "Each thread computes once, before the loop, one shared byte address per operand (sbase plus a constant index) and one global pointer per operand (A + (bm+ar)*K + kbase + ac, B + (kbase+rb)*N + bn + qb); cp16o<OFF> folds the stage and unit offsets into the cp.async address immediate, and the pointers advance by BK / BK*N per tile inside load_tile.",
+      "why_it_helps": "The copy loop becomes six cp.async instructions with immediate offsets and two 64-bit adds, so the LSU issue path is not clogged with address math and the copies are issued early enough to overlap the compute.",
+      "catalog_entry": "new",
+      "introduced_in_round": 4,
+      "in_catalog": false,
+      "introduced_round_result": {
+        "round": 4,
+        "ms": 5.11068797,
+        "speedup_vs_baseline": 7.6149686066629485
+      }
+    },
+    {
+      "name": "512 threads, 4x4 warp grid (16 warps/SM)",
+      "profiling_signature": "Round 1 (6.645 ms): 8 warps per SM = 2 per scheduler, stall:math_pipe_throttle 4.2 and stall:barrier 2.4 per issued instruction, achieved occupancy 16.7 %, tensor pipe 47.9 %.",
+      "fix": "Block size 512 threads arranged as a 4x4 warp grid over the 128x256 tile (warp tile 32x64), one block per SM with 100352 B of dynamic shared memory and __launch_bounds__(512).",
+      "why_it_helps": "Doubling the warps per scheduler gives each scheduler a second independent MMA stream to issue from, so pipe latency and barrier waits in one warp are covered by another while the shared-memory budget stays a single block per SM.",
+      "catalog_entry": "new",
+      "introduced_in_round": 2,
+      "in_catalog": false,
+      "introduced_round_result": {
+        "round": 2,
+        "ms": 6.64576006,
+        "speedup_vs_baseline": 5.844310853738525
+      }
+    }
+  ]
+}

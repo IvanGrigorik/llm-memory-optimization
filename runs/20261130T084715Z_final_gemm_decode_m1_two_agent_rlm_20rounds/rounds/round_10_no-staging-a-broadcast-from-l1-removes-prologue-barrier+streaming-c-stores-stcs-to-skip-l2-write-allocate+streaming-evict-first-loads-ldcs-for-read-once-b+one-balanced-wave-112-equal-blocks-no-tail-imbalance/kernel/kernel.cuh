@@ -1,0 +1,162 @@
+
+// Round 10 = round 7 (0.5313 ms, 879.9 GB/s, DRAM read 96.6 % of peak, DRAM active 97.1 %,
+// 93 regs, no spill) with the last two structural bubbles removed:
+//
+//  * A is NO LONGER staged into shared memory.  The 16 KB sA copy plus its block-wide
+//    __syncthreads() sat in front of every block, so no block could consume its first B load
+//    until the whole A row had been copied and all 16 warps had rendezvoused.  Now each warp
+//    reads its own 32 B piece of A straight from global through the read-only path
+//    (__ldg, LDG.E.CONSTANT.128); A is only 16 KB = 128 lines, so after the first pass these
+//    are L1 hits (B uses __ldcs evict-first, so it does not push A out of L1).
+//    The kernel now has NO barrier before the epilogue.
+//  * the first UNROLL = 16 B loads are the very first instructions of the kernel, so DRAM is
+//    busy from cycle 0.
+//  * the C store is __stcs (write-streaming / evict-first): C is 112 KB written once and never
+//    re-read here, so it must not allocate L2 lines over the streaming B traffic.
+//
+// Unchanged from round 7: BN = 256, NB = 112 blocks (one balanced wave, one block/SM),
+// THREADS = 512, VEC = 8, NSLOT = 32 (s = tid%32, g = tid/32 = warp id, so a warp load is one
+// contiguous 512 B run of one k row), KGRP = 16, KC = 512, UNROLL = 16 consecutive k rows per
+// thread per iteration, ASTEP = 256 rows/chunk, NCHUNK = 32 chunks, int4 __ldcs B loads,
+// accum8 = __half22float2 + 8 FP32 fmaf, no __syncthreads() inside the k loop, and the
+// zero-DRAM in-block split-K epilogue that reuses sA as a 16 x 256 FP32 partial buffer.
+//
+// Coverage is exact: 16 groups x 16 rows = 256 rows per chunk, 32 chunks = 8192 = K; the A
+// vectors A + 16g + {0,8} and A + 256j + 16g + {0,8} stay inside the 8192-half row for every
+// (j, g), and every thread still covers 512 k rows.  No tails, no masks.
+#pragma once
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstddef>
+
+namespace gemm_decode {
+constexpr int M = 1, N = 28672, K = 8192;   // the only shape this kernel must handle
+
+constexpr int VEC     = 8;                   // halves per thread per k row -> one 16 B load
+constexpr int BN      = 256;                 // contiguous columns owned by one block
+constexpr int NB      = N / BN;              // 112 column blocks (grid.x) = one balanced wave
+constexpr int THREADS = 512;                 // 16 warps; one block per SM
+constexpr int NSLOT   = BN / VEC;            // 32 column slots == one full warp
+constexpr int KGRP    = THREADS / NSLOT;     // 16 in-block split-K groups == warp id
+constexpr int KC      = K / KGRP;            // 512 k rows per thread
+constexpr int UNROLL  = 16;                  // consecutive k rows per iteration
+constexpr int ASTEP   = KGRP * UNROLL;       // 256 k rows per chunk
+constexpr int NCHUNK  = K / ASTEP;           // 32 chunks over K
+
+static_assert(N % BN == 0, "N must tile exactly");
+static_assert(NSLOT * VEC == BN, "one 16 B chunk per slot");
+static_assert(NSLOT * KGRP == THREADS, "thread grid must tile");
+static_assert(NSLOT == 32, "one warp must cover exactly one k row (512 B run)");
+static_assert(K % KGRP == 0, "K must split exactly");
+static_assert(K % ASTEP == 0, "chunks must tile K");
+static_assert(ASTEP == KGRP * UNROLL, "chunk = groups x rows");
+static_assert(KC == NCHUNK * UNROLL, "k loop must be exact");
+static_assert(ASTEP * (NCHUNK - 1) + UNROLL * (KGRP - 1) + UNROLL == K, "A rows in range");
+static_assert(KGRP * BN * (int)sizeof(float) <= K * (int)sizeof(__half),
+              "reduce buffer must fit in sA");
+}  // namespace gemm_decode
+
+struct Acc8 { float a0, a1, a2, a3, a4, a5, a6, a7; };
+
+// Unpack one 16 B (8 halves) register payload and fold it into 8 FP32 accumulators.
+__device__ __forceinline__ void accum8(Acc8& c, float a, const int4& r) {
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&r.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&r.w));
+    c.a0 = fmaf(a, f0.x, c.a0);
+    c.a1 = fmaf(a, f0.y, c.a1);
+    c.a2 = fmaf(a, f1.x, c.a2);
+    c.a3 = fmaf(a, f1.y, c.a3);
+    c.a4 = fmaf(a, f2.x, c.a4);
+    c.a5 = fmaf(a, f2.y, c.a5);
+    c.a6 = fmaf(a, f3.x, c.a6);
+    c.a7 = fmaf(a, f3.y, c.a7);
+}
+
+// Two 16 B read-only global loads fetch the 16 consecutive A values this iteration needs.
+// Whole warp shares the same address (g = warp id), so each LDG is a warp broadcast.
+__device__ __forceinline__ void load_a16(__half2 (&ah)[8], const __half* __restrict__ p) {
+    const int4 lo = __ldg(reinterpret_cast<const int4*>(p));      // halves 0..7
+    const int4 hi = __ldg(reinterpret_cast<const int4*>(p + 8));  // halves 8..15
+    ah[0] = *reinterpret_cast<const __half2*>(&lo.x);
+    ah[1] = *reinterpret_cast<const __half2*>(&lo.y);
+    ah[2] = *reinterpret_cast<const __half2*>(&lo.z);
+    ah[3] = *reinterpret_cast<const __half2*>(&lo.w);
+    ah[4] = *reinterpret_cast<const __half2*>(&hi.x);
+    ah[5] = *reinterpret_cast<const __half2*>(&hi.y);
+    ah[6] = *reinterpret_cast<const __half2*>(&hi.z);
+    ah[7] = *reinterpret_cast<const __half2*>(&hi.w);
+}
+
+// Writes its 256 columns of C directly: in-block split-K reduction, no partials in DRAM.
+__global__ void __launch_bounds__(gemm_decode::THREADS)
+gemm_kernel(const __half* __restrict__ A, const __half* __restrict__ B, float* __restrict__ C) {
+    using namespace gemm_decode;
+    __shared__ __align__(16) __half sA[K];  // epilogue reduce buffer only (16 x 256 FP32)
+
+    const int tid = threadIdx.x;
+    const int s   = tid % NSLOT;         // column slot: columns n0 + s*8 .. +8
+    const int g   = tid / NSLOT;         // k group == warp id
+    const int n0  = blockIdx.x * BN;     // first column of this block
+
+    // chunk j covers rows [ASTEP*j, +ASTEP); group g takes the 16 consecutive rows ASTEP*j+16g
+    const __half* bp = B + static_cast<std::size_t>(UNROLL * g) * N + (n0 + s * VEC);
+    const std::size_t CHSTEP = static_cast<std::size_t>(ASTEP) * N;  // one chunk of k rows
+
+    // ---- no A staging, no barrier: the first 16 B loads are the first instructions ----
+    int4 v0[UNROLL];
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u)   // streaming: B is read once, never reused
+        v0[u] = __ldcs(reinterpret_cast<const int4*>(bp + static_cast<std::size_t>(u) * N));
+
+    Acc8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    {   // chunk j = 0 with the prefetched payload; A read from L1 after the LDGs are in flight
+        __half2 ah[8];
+        load_a16(ah, A + UNROLL * g);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float2 f = __half22float2(ah[t]);
+            accum8(acc, f.x, v0[2 * t]);
+            accum8(acc, f.y, v0[2 * t + 1]);
+        }
+    }
+    bp += CHSTEP;
+
+    for (int j = 1; j < NCHUNK; ++j) {
+        int4 v[UNROLL];
+#pragma unroll
+        for (int u = 0; u < UNROLL; ++u)
+            v[u] = __ldcs(reinterpret_cast<const int4*>(bp + static_cast<std::size_t>(u) * N));
+        __half2 ah[8];
+        load_a16(ah, A + ASTEP * j + UNROLL * g);   // 32 B aligned, warp-broadcast L1 hit
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float2 f = __half22float2(ah[t]);
+            accum8(acc, f.x, v[2 * t]);
+            accum8(acc, f.y, v[2 * t + 1]);
+        }
+        bp += CHSTEP;
+    }
+
+    // ---- zero-DRAM epilogue: sA is untouched until here, now it is KGRP x BN FP32 partials ----
+    __syncthreads();
+    float* red  = reinterpret_cast<float*>(sA);
+    float* mine = red + g * BN + s * VEC;   // 32 B aligned: no slot is written twice
+    *reinterpret_cast<float4*>(mine)     = make_float4(acc.a0, acc.a1, acc.a2, acc.a3);
+    *reinterpret_cast<float4*>(mine + 4) = make_float4(acc.a4, acc.a5, acc.a6, acc.a7);
+    __syncthreads();
+
+    if (tid < BN) {
+        float sum = 0.f;
+#pragma unroll
+        for (int q = 0; q < KGRP; ++q) sum += red[q * BN + tid];  // conflict free, stride 256
+        __stcs(&C[n0 + tid], sum);   // write-streaming: C is never re-read by this kernel
+    }
+}
+
+inline void launch_gemm(const __half* A, const __half* B, float* C, cudaStream_t stream) {
+    using namespace gemm_decode;
+    gemm_kernel<<<NB, THREADS, 0, stream>>>(A, B, C);
+}

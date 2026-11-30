@@ -1,0 +1,1 @@
+Identical mapping to the fastest round (112 blocks x 512 threads, 256-column tiles, 8 consecutive k-rows per thread) but B is loaded with plain read-only __ldg instead of __ldcs evict-first, to measure whether the streaming hint helps or hurts the L2/DRAM path. Single-variable change; expects to confirm or reject the cache-policy choice.

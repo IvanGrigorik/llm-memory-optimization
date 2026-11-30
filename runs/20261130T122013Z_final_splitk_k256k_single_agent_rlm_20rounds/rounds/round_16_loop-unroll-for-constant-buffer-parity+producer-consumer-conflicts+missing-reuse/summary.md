@@ -1,0 +1,1 @@
+Round-4 kernel with the k-loop unrolled by 2: the trip count (1024) is a compile-time constant and even, so both double-buffer parities become immediate constants and the per-iteration address arithmetic and stage-parity branch disappear. Same 256x128x64 tile, 16 warps of 32x64, 2-stage cp.async, split-K=4.

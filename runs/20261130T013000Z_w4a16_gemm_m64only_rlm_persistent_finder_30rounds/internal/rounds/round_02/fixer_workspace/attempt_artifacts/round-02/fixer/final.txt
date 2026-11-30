@@ -1,0 +1,7 @@
+Repaired kernel written to `answer.json`.
+
+**Diagnosis:** the failure was precision, not the mma mapping — `-28.984375` vs `-29` is exactly one FP16 ulp, the signature of folding the per-128 scale into the weight *before* rounding it to FP16.
+
+**Fix:** `sB` now stores only the raw nibble value `(q-8)` as FP16 (exact, since |q-8| ≤ 8), and the per-128-k scale is applied to the group accumulator in fp32 once every 128 k (KC=64 is half a group, so the odd chunks do 8 `fmaf` + 8 zeroing + 4 scale reads per thread). That reproduces the reference's dequantize-then-accumulate arithmetic exactly, with fp32 accumulators and a single `__float2half_rn` per output.
+
+Everything else from the tensor-core design is kept: grid `n/32` (344 blocks), 256 threads, 64×32 tile, `sA[64][72]`/`sB[32][72]` FP16 (now `__align__(16)`), `ss[32][33]`, ~15.9 KB/block, `mma.sync.m16n8k16.row.col.f32.f16.f16.f32` with Finder's warp/lane mapping, next-chunk register prefetch, sector-friendly weight staging (`wcol = 4*warp + lane>>3`) and a single 16 B shared store.

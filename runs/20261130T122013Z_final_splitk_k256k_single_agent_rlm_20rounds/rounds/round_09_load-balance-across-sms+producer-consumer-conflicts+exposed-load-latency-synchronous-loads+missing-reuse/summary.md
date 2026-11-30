@@ -1,0 +1,1 @@
+Same 142-block flat work list with per-segment scratch slots; the reduce kernel now covers all 32768 floats of each tile (each thread handles four float4s instead of one, which had left 3/4 of C unwritten).

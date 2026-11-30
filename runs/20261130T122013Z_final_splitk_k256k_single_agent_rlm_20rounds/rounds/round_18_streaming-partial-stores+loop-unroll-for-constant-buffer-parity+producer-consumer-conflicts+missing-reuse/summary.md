@@ -1,0 +1,1 @@
+Round-4 kernel with three low-risk refinements combined: the k-loop unrolled by 2 (constant buffer parities), a 100% shared-memory carveout hint, and the split-K partial stores issued as evict-first streaming stores so the 4 MB of partials do not evict the A/B tiles that the other blocks are still reusing from L2.

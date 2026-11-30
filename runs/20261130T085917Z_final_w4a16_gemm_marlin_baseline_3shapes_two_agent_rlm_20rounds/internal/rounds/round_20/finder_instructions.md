@@ -1,0 +1,22 @@
+Base: round 19 (best measured: 0.04198 / 0.04301 / 0.04608). Start from round 19's kernel.cuh VERBATIM. Only kernel.cuh changes. ONE parameter for the m <= 16 instantiations: the stage count goes 3 -> 4. Everything else stays exactly as round 19.
+
+WHY THIS IS THE RIGHT LAST EXPERIMENT
+- Round 19's ncu profile (m1): kernel 28.96 us for 23.28 MB at 804 GB/s = 88.4% of the 910 GB/s peak, L2 throughput only 24%, tensor pipe 12.7%, zero shared-memory bank conflicts. The kernel is at the DRAM ceiling and the remaining stall is long_scoreboard (7.33) on the weight-dequant/scale path, i.e. the memory system being the limit.
+- With 3 stages the m<=16 pipeline keeps only `stages - 2 = 1` cp.async group (8 KB of B) in flight per block. The m>16 instantiation runs 4 stages, i.e. 2 groups (16 KB), and that is the only structural difference left between the two pipelines.
+- The reason we stopped at 3 stages in round 13 was the 49,152 B static cap: 4 stages is 4 * 12,544 = 50,176 B, which is 1,024 B over. But the shared-memory carveout ladder is 0 / 8 / 16 / 32 / 64 / 100 KB, and BOTH 37,632 B (3 stages) and 50,176 B (4 stages) round up to the same 64 KB step. So the only thing 4 stages costs is the one-time opt-in attribute in prepare_w4a16_weights (which we already call) and the loss of the static-array form - it does NOT change the carveout or the L1 size the kernel runs with. That makes this a clean, single-variable A/B on prefetch depth at unchanged occupancy (1 block/SM either way).
+
+THE CHANGE
+1. STAGES_SMALL: 3 -> 4 for the (1,8,8,-1) and (1,8,8,8) instantiations. SMEM_SMALL becomes smem_bytes<1,8,8,4>() = 50,176 B and must be passed to BOTH cudaFuncSetAttribute and the <<<...>>> launch for those two entries (no longer 0, so set_smem_attr's early return must not fire for them).
+2. Because 50,176 B > 49,152 B, those two instantiations can no longer take the static-array path. Keep round 19's mechanism as it is (`sh_int4*16 <= 49152` chooses static) - it will now select `sh_dyn` for them automatically. Do not hand-patch it, and do not lower the threshold.
+3. Keep the carveout pinning from round 19 unchanged: 67 for the two m<=16 kernels (64 KB step covers 50,176 B), 100 for (4,8,8,8).
+4. Nothing else. Do not change the m > 16 instantiations ((2/3/4,8,8,8) at 4 stages: 66,560 / 82,944 / 99,328 B), thread_k = thread_n = 128, blocks = min(prob_n/thread_n, sms), the three-lambda fetch_to_shared with b_first, the round-16 hoisted scale fragment, the round-7 B repack and its five B-addressing lines, the scale layout, the patch-barrier lines, thread_block_reduce, global_reduce, write_result, the literal kernel name, both interfaces, one cudaLaunchKernel per timed call, no __launch_bounds__, no L2 prefetch qualifier.
+
+WHY 4 STAGES IS CORRECT (unchanged invariants)
+The pipeline is generic in `stages`: wait_for_stage uses cp_async_wait<stages-2> = wait_group(2), start_pipes issues `stages-1 = 3` groups for tiles 0..2 into slots 0..2, and the main loop's fetch at pipe q writes slot (q + stages - 1) % stages = (q + 3) % 4 = (q - 1) % 4, whose last read was at pipe q-1 and is separated from this write by that pipe's barrier. `stages` stays even, b_sh_wr_iters stays 2 (the k%2 register double-buffer is independent of the stage count), and the post-loop `a_gl_rd += a_gl_rd_delta_o * stages` stays consistent because exactly `stages` tiles are consumed per outer iteration. slice_iters = 32 k-tiles per block, far more than `stages`, so the `slice_iters >= stages` predicate behaves as before.
+
+PITFALLS
+- 50,176 B must go to both the attribute and the launch for both m<=16 entries; if the attribute stays at 37,632 B the launch fails.
+- Do not raise the static-array threshold above 49,152 B to force the static path - that would exceed the documented static limit.
+- Do not change the m>16 stage counts (round 15 showed 3 stages costs m64 2.93 us).
+- Do not touch the m=33 or correctness-only paths.
+- You cannot compile or profile. In your summary: state the static/dynamic choice and exact byte count for all five reachable instantiations, the dynamic smem passed to each launch, the carveout percentage set for each, and confirm by diff against round 19 that the only functional change is STAGES_SMALL 3 -> 4 with its smem constant.

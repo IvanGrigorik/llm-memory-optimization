@@ -1,0 +1,8 @@
+Wrote `answer.json` with the round-8 kernel.
+
+**What it does:** keeps round 5's geometry (320 threads / 10 warps, 32×160 block, 138 blocks, warp = 2 m-tiles × 2 n-tiles, 4 mma per k16 step) and attacks its two stalls:
+- **Fewer barriers:** x staged in 256-k units (`xs[3][32][264]`, conflict-free ldmatrix, 16-B-aligned cp.async dests), copied one unit ahead at even chunks → `__syncthreads` only on even chunks (16 instead of 32).
+- **Warp-private weights:** each warp stages only its own two 8-column tiles (2×16 B per lane, 4 stages × 10,240 B), so weights need no barrier — only the per-thread wait plus `__syncwarp` on odd chunks.
+- **Dequant ILP:** 4 uint4 LDS + 16 `deq_pair` into `b[2][4][2]`, then 8 `ldmatrix.x4` and 16 mma, hiding the SHF→LOP3→HADD2 chain inside the warp.
+
+**Two deviations from Finder's text:** (1) `cp_wait<1>` instead of `<2>` — with one commit group per chunk and the x unit issued at `gg`, group `gg` is still pending at `gg+2` under `wait<2>`, contradicting Finder's own trace that it is complete at `gg+3`; `wait<1>` makes it exactly safe. (2) `xs` moved into dynamic shared memory, since 50,688 B of static `__shared__` exceeds the 48 KB static cap; total opt-in dynamic is 91,648 B (1 block/SM). `prepare_w4a16_weights`, layouts, `deq_pair`, the fp32 per-128-k scale fold and `okW` predication are unchanged.

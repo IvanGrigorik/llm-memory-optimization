@@ -1,0 +1,86 @@
+
+// Round 6: 256-column tile with 512 threads (16 warps) per block: twice the independent load streams per SM while keeping 8 in-flight 16-B loads per thread; 112 blocks.
+#pragma once
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstddef>
+
+namespace gk {
+constexpr int N = 28672, K = 8192;
+constexpr int BN = 256, THREADS = 512, VEC = 8;
+constexpr int COLS = BN / VEC;              // threads covering one 16-B-per-thread row segment
+constexpr int KLANES = THREADS / COLS;      // independent k-lanes per block
+constexpr int UNROLL = 8;            // consecutive k-rows per thread = loads in flight
+constexpr int AN = 1;                    // 16-B A chunks each thread needs per k-step
+constexpr int KSTEP = KLANES * UNROLL;
+constexpr int KV = N / VEC;                 // uint4 per B row
+constexpr int KA = K / VEC;                 // uint4 per A row
+constexpr int NB = N / BN;
+static_assert(K % KSTEP == 0, "");
+static_assert(KLANES * AN * VEC == KSTEP, "");
+}
+
+__global__ void __launch_bounds__(512) gemm_kernel(const __half* __restrict__ A, const __half* __restrict__ B,
+                                 float* __restrict__ C) {
+    using namespace gk;
+    __shared__ float red[KLANES][BN];
+
+    const int tid = threadIdx.x;
+    const int tx = tid % COLS;
+    const int ty = tid / COLS;
+    const int bn = blockIdx.x * BN;
+
+    float acc[VEC];
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) acc[j] = 0.f;
+
+    const uint4* __restrict__ Bv = reinterpret_cast<const uint4*>(B);
+    const uint4* __restrict__ Av = reinterpret_cast<const uint4*>(A);
+    const std::size_t cbase = (std::size_t)(bn / VEC) + tx;
+    const std::size_t koff = (std::size_t)(ty * UNROLL) * KV;
+    const int abase = ty * AN;              // this thread's first A chunk inside a k-step
+
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += KSTEP) {
+        uint4 v[UNROLL];
+#pragma unroll
+        for (int u = 0; u < UNROLL; ++u)
+            v[u] = __ldcs(&Bv[koff + (std::size_t)(k0 + u) * KV + cbase]);
+        uint4 a8[AN];
+#pragma unroll
+        for (int c = 0; c < AN; ++c) a8[c] = __ldg(&Av[k0 / VEC + abase + c]);
+        const __half2* ah = reinterpret_cast<const __half2*>(a8);
+        float af[UNROLL];
+#pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const float2 f = __half22float2(ah[u >> 1]);
+            af[u] = (u & 1) ? f.y : f.x;
+        }
+#pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const float a = af[u];
+            const __half2* h = reinterpret_cast<const __half2*>(&v[u]);
+#pragma unroll
+            for (int j = 0; j < VEC / 2; ++j) {
+                const float2 f = __half22float2(h[j]);
+                acc[2 * j]     = fmaf(a, f.x, acc[2 * j]);
+                acc[2 * j + 1] = fmaf(a, f.y, acc[2 * j + 1]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < VEC; ++j) red[ty][tx * VEC + j] = acc[j];
+    __syncthreads();
+    if (tid < BN) {
+        float s = 0.f;
+#pragma unroll
+        for (int t = 0; t < KLANES; ++t) s += red[t][tid];
+        C[bn + tid] = s;
+    }
+}
+
+inline void launch_gemm(const __half* A, const __half* B, float* C, cudaStream_t stream) {
+    gemm_kernel<<<gk::NB, gk::THREADS, 0, stream>>>(A, B, C);
+}

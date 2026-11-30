@@ -78,6 +78,9 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--cuda-arch", help="CUDA compilation target, e.g. sm_80 or sm_89")
     report = commands.add_parser("report")
     report.add_argument("--run", required=True)
+    learned = commands.add_parser("strategies", help="Ask a finished RLM run's agent which strategies its fastest "
+                                                     "kernel uses (writes learned_strategies.json)")
+    learned.add_argument("--run", required=True)
     viewer = commands.add_parser("serve", help="Open the read-only run explorer")
     viewer.add_argument("--runs", default="runs", help="Directory containing optimization runs")
     viewer.add_argument("--host", default="127.0.0.1")
@@ -111,6 +114,10 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "serve":
             from .viewer import serve
             serve(Path(arguments.runs), arguments.host, arguments.port)
+            return 0
+        if arguments.command == "strategies":
+            from . import loop
+            print(loop.strategies(Path(arguments.run).resolve()))
             return 0
         if arguments.command == "report":
             from .evaluation import report

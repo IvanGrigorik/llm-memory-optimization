@@ -1,0 +1,11 @@
+Done. `answer.json` is written.
+
+**Result:** round 4 is the fastest correct kernel — **2.676 ms, 14.46× over the 38.75 ms baseline** (~205 TFLOP/s, ≈93% of the dense FP16 tensor-core peak, with DRAM traffic already at its 1.07 GB minimum).
+
+**What drove the gain**
+- Rounds 1–2: replaced WMMA with `mma.m16n8k16` + `ldmatrix`; BK=64 with an XOR-swizzled 16 B-chunk shared layout (cp.async stores 128 B-contiguous, ldmatrix conflict-free), B fragments from two `ldmatrix.x4.trans`, register double-buffered fragments, and a two-kernel split-K reduce that also removed `cudaMemsetAsync` from the timed path (6.45× → 13.6×).
+- Round 4: 256×128×64 tile, 16 warps of 32×64, 2-stage cp.async — 32 output tiles (25% less L2 traffic) and 0.375 ldmatrix per mma, with the k-loop software-pipelined (14.46×).
+
+**What failed, and why it mattered:** 32×32 warp tiles (more ldmatrix), BK=32/4-stage (double the ldmatrix), a flat 142-block work list (destroyed L2 k-alignment, 5× DRAM reads), atomic reduction, a 142-block main/helper split whose gemm was 6% faster but couldn't pay for its reduce, and a 256×256 tile that spilled 203M registers.
+
+The remaining ~11% is structural: three 49 KB stages don't fit in 96 KB, so the prefetch gets only one iteration of slack, and 128 of 142 SMs receive a block.

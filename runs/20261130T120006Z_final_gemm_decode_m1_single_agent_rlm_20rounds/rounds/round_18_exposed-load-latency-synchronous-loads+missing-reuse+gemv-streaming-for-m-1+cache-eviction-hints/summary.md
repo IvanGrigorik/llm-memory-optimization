@@ -1,0 +1,1 @@
+Best config (224 blocks x 512 threads, 256-column tiles, two blocks per SM = 32 warps) with the per-thread pipeline deepened to 16 consecutive k-rows: 16 independent 16-B __ldcs loads in flight per thread, i.e. roughly twice the in-flight bytes per SM of the previous best, still at 1-2 blocks per SM. Targets the residual long-scoreboard gap in the DRAM stream.

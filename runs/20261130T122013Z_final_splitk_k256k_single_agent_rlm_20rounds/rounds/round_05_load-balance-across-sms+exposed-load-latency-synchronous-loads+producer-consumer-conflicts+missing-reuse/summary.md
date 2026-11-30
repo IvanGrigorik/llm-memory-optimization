@@ -1,0 +1,1 @@
+Same 142-block flat-work-list design, with a __syncthreads() before each segment prologue so the next segment's cp.async cannot overwrite shared memory that a slower warp is still reading from the previous segment.

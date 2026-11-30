@@ -1,0 +1,7 @@
+Wrote `answer.json`.
+
+**What I changed (round 6 → round 7):** only the A-broadcast path, exactly as Finder asked. Each thread now owns 16 *consecutive* k rows per iteration (group `g` of chunk `j` covers rows `[256j+16g, +16)`), so its 16 A values are one contiguous 32 B run of `sA` fetched by **2 × LDS.128** instead of 16 × `LDS.U16`. Per-iteration MIO instructions go from 32 (16 LDG + 16 LDS) to 18 (16 `LDG.E.EF.128` + 2 `LDS.128`). Coverage verified in code and by static asserts: 16 groups × 16 rows × 32 chunks = 8192 = K, 512 rows/thread unchanged, `ASTEP == KGRP*UNROLL`, `KC == NCHUNK*UNROLL`; all `sA` vectors 32 B aligned. The two `LDS.128` are issued *after* the 16 B loads so their latency hides behind the LDGs.
+
+**Everything else byte-identical to round 6:** BN=256, NB=112 blocks, THREADS=512 (one block/SM), NSLOT=32, VEC=8, UNROLL=16 `__ldcs` streaming `int4` loads, prologue prefetch before the A staging barrier, 16 KB `sA` staged once (APASS=2), no `__syncthreads()` in the k loop, `accum8` with `__half22float2` + 8 `fmaf` (now fed as 8 `half2` pairs so only one `float2` is live at a time — a small register saving versus round 6), and the same zero-DRAM in-block split-K epilogue.
+
+Registers/spill, the SASS mix of one loop iteration, and `dram__bytes_read.pct_of_peak` / `dram__cycles_active` must come from the controller (no ptxas here). If it spills or is not faster, the documented fallback is the UNROLL=8 / ASTEP=128 variant (one `LDS.128` per iteration).

@@ -97,6 +97,16 @@ def rounds_table(rounds: list[dict], best: int) -> str:
         strategies = ", ".join(entry.get("strategies") or []) or "-"
         lines.append(f"| {entry['round']} | {entry['name']}{mark} | {strategies} | {_built_on(entry)} | "
                      f"{'yes' if entry.get('correct') else 'no'} | {_time(entry)} | {_speedup(entry)} |")
+    shaped = [entry for entry in rounds if entry.get("cases")]
+    if shaped:
+        names = list(shaped[0]["cases"])
+        lines += ["", "The speedup above is the geometric mean over the timed cases and the time is the first case's. "
+                  "Each case, as time in ms (speedup vs baseline):", "",
+                  "| Round | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+        for entry in shaped:
+            cells = [f"{entry['cases'][name]['ms']:.4g} ({entry['cases'][name]['speedup_vs_baseline']:.3f}x)"
+                     if name in entry["cases"] else "-" for name in names]
+            lines.append(f"| {entry['round']} | " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 
@@ -125,13 +135,37 @@ def _round_notes(entry: dict) -> list[str]:
     return lines
 
 
+def finder_outcome_message(state: dict, attempt_errors: list[str]) -> str:
+    """What a Finder that lives across rounds is told after each round: the result of the round it planned."""
+    config, rounds = state["config"], state["rounds"]
+    entry = rounds[-1]
+    number = state["round"] + 1
+    status = (f"correct, {_time(entry)} ms, {_speedup(entry)} vs baseline" if entry.get("correct")
+              else f"failed after {entry.get('attempts', 0)} submissions")
+    lines = [f"# Result of round {entry['round']}", "",
+             f"- Built on: round {_built_on(entry)}",
+             f"- Strategies: {', '.join(entry.get('strategies') or []) or '-'}",
+             f"- Result: {status}",
+             f"- Fixer submissions: {entry.get('attempts', 0)}", ""]
+    for index, error in enumerate(attempt_errors, 1):
+        lines += [f"## Failed submission {index}", "", "```text", _clip(error, 1500), "```", ""]
+    lines += ["## Fixer's summary", "", _clip(entry.get("summary") or "(no summary)", SUMMARY_CHARS), "",
+              f"# Rounds so far (this is round {number} of {config['limits']['max_rounds']})", "",
+              rounds_table(rounds, state["best"]), "",
+              "Choose the next experiment: the round to build on, the strategies, and your instructions for the "
+              "new Fixer. Finish by writing answer.json again and replying with a short confirmation."]
+    return "\n".join(lines)
+
+
 def fixer_message(state: dict, environment: dict, device: dict | None,
-                  base_round: int, strategies: list[str]) -> str:
+                  base_round: int, strategies: list[str], instructions: str | None = None) -> str:
     config = state["config"]
     lines = [hardware(environment, device, config), "", kernel(state["spec"]), "",
              "# This round", "", f"- Edit the kernel of round {base_round}.",
-             f"- Apply these strategies, in priority order: {', '.join(strategies)}.", "",
-             "# Previous rounds", ""]
+             f"- Apply these strategies, in priority order: {', '.join(strategies)}.", ""]
+    if instructions is not None:
+        lines += ["## Finder's instructions", "", instructions.strip(), ""]
+    lines += ["# Previous rounds", ""]
     for entry in state["rounds"]:
         lines += _round_notes(entry)
     return "\n".join(lines).rstrip()

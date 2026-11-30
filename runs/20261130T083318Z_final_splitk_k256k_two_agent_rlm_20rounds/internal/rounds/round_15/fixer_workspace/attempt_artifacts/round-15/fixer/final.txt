@@ -1,0 +1,10 @@
+Wrote `answer.json`.
+
+**What changed vs round 13:** only the fragment loads. The ncu source view confirmed Finder's diagnosis — each of the 24 `LDSM` per k-tile was preceded by an extra `IMAD.U32 R, R0, 0x2, Rbase` (lane index kept in halves and re-scaled per site, combined with a per-site generic→shared base register), giving 34.6 M / 76.5 M instructions on the A/B ldmatrix lines.
+
+I now bypass `wmma::load_matrix_sync` with hand-written `ldmatrix.sync.aligned.m8n8.x4[.trans].shared.b16` on **shared** addresses:
+- `aldm`/`bldm` are computed once per thread: `sbase + wm*1024 + (lane&15)*32 + (lane>>4)*16` (A) and `sbase + wn*128 + (lane&15)*528 + (lane>>4)*16` (B) — already in bytes, so no `*2` rescale exists anywhere in the loop.
+- Every stage/kk/j offset is a template immediate (`[%4+%5]` with an `"n"` operand): A `0,512,4096,4608,8192,8704,12288,12800`; B `24832 + {0,32,64,96} + kk*528` (stage-1 variants `+50176`).
+- Per k-tile: 8 `LDSM` (2 A + 4 B preload + 4 B refills) + 8 `HMMA` with **zero** address arithmetic, identical 6-ldmatrix/8-mma/`bf[4]`-recycling schedule.
+
+Geometry, copy mapping, `LDB`, `kbase` on both pointers, epilogue, memset and `__launch_bounds__(512)` are untouched; ~88 fragment registers, so no spills expected.

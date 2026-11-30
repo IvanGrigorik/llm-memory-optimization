@@ -1,0 +1,6 @@
+Round 7 repair: the cp.async x pointer stride was wrong (advanced 8 uint4 = 64 halves per chunk instead of KC halves = 16 uint4 = 256 B), so every chunk after the first read x at half the correct k offset. Fixed to xp0 += 16 / xp1 += 16. Everything else is the intended round-7 diet on round 6 (tiling, KC=128, grid 344, 256 threads, launch_bounds(256,3), numerics, prepare and fallback untouched):
+
+1) fa[2][4]/fb[2][4] (runtime `st & 1` index -> IMAD.MOV copies) replaced by two named fragment register sets a0..a3/b0..b3 and na0..na3/nb0..nb3 driven by one fully unrolled 8-step ldA/ldB (+0,+32,+64,...,+224 bytes) + mma sequence; B pairs {b0,b1}/{b2,b3} as in round 6; steps 0 = mma_init (zero C) then mma_acc.
+2) x staging via 4x cp.async.cg.shared.global 16 B (src-size 16 or 0 = zero fill for rows >= m), commit_group + wait_group 0 immediately before the second __syncthreads. Weight words keep the LDG + byte_perm path with a 1-chunk-ahead register prefetch.
+3) Tail branch gone: onext = min(kc+1, NC-1); two 64-bit x pointers (+16 uint4/chunk) and one 32-bit weight index.
+4) sA staging map: xpart = lane&7 with a second unit at +64 halves, so each shared-store phase is one contiguous 128 B run of one padded row and each cp.async is one contiguous 128 B global read; strides 136 kept; sA pre-zeroing dropped (cp.async zero fill covers rows >= m).

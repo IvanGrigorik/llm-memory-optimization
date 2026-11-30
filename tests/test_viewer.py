@@ -157,3 +157,12 @@ def test_web_api_rejects_unsafe_artifacts(web_server, path):
     with pytest.raises(HTTPError) as error:
         urlopen(web_server + "/api/file?" + urlencode({"id": "sample-run", "path": path}))
     assert error.value.code in (400, 404)
+
+
+def test_detail_carries_the_expert_reference_of_its_benchmark(library):
+    assert library.detail("sample-run")["reference"] is None
+    benchmark = library.detail("sample-run")["spec"].get("id")
+    (library.root / "expert_reference.json").write_text(json.dumps({
+        benchmark: {"name": "Expert", "cases": {"case": {"ms": 0.5}}}, "other": {"name": "Other", "cases": {}}}))
+    assert library.detail("sample-run")["reference"] == {"name": "Expert", "cases": {"case": {"ms": 0.5}}}
+    assert "expert_reference.json" not in [run["id"] for run in library.index()["runs"]]
