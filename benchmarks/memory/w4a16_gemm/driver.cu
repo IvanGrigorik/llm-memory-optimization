@@ -66,7 +66,12 @@ template <class F> void time_launches(F&& launch, cudaStream_t stream, int warmu
     check_cuda(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, 0));
     const std::size_t flush_bytes = std::max<std::size_t>(2 * std::size_t(l2_bytes), 1 << 20);
     DeviceBuffer flush(flush_bytes);
-    auto clear_l2 = [&]() { check_cuda(cudaMemsetAsync(flush.data, 0, flush_bytes, stream)); };
+    // Lines a kernel marked as persisting (L2 access-policy window) would survive the overwrite, so unmark them first.
+    auto clear_l2 = [&]() {
+        check_cuda(cudaStreamSynchronize(stream));
+        check_cuda(cudaCtxResetPersistingL2Cache());
+        check_cuda(cudaMemsetAsync(flush.data, 0, flush_bytes, stream));
+    };
     for (int i = 0; i < warmups; ++i) { clear_l2(); launch(); }
     check_cuda(cudaStreamSynchronize(stream));
     cudaEvent_t start, stop;

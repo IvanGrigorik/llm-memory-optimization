@@ -1,4 +1,4 @@
-"""Generate the five shape-specific GEMM benchmarks from benchmarks/memory/gemm_shapes/*_template.*.
+"""Generate the six shape-specific GEMM benchmarks from benchmarks/memory/gemm_shapes/*_template.*.
 
 Writes benchmarks/memory/gemm_shapes/<name>/{driver.cu,kernel.cuh} and benchmarks/manifests/gemm_<name>.yaml.
 Run from the repository root: python3 scripts/make_gemm_shapes.py
@@ -18,6 +18,8 @@ SHAPES = {
                     "LLM MLP projection at prefill (8192 tokens, 8192 -> 28672); A 128 MiB, B 448 MiB, C 896 MiB."),
     "decode_m32": (32, 28672, 8192, 32,
                    "LLM decode-sized batch of 32 rows against a 8192 x 28672 weight; A is 0.5 MiB, B 448 MiB, C 3.5 MiB."),
+    "decode_m1": (1, 28672, 8192, 1,
+                  "LLM decode of a single token: one row against a 8192 x 28672 weight; A is 16 KiB, B 448 MiB, C 112 KiB."),
     "splitk_k256k": (1024, 1024, 262144, 262144,
                      "Very long reduction (K = 262144) into a small 1024 x 1024 output; A and B are 512 MiB each."),
     "wide_k256": (32768, 32768, 256, 256,

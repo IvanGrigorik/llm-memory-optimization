@@ -1,0 +1,12 @@
+`answer.json` is written with the repaired kernel.
+
+What I did: attempt 1's restructure (pair body as a macro, 4-chunk unrolled hot loop, peeled 2-pair tail, uniform-address copy path) failed the reference check, so I rolled it back instead of resubmitting it, and reduced the change to the one item I could trace end-to-end.
+
+The file is now **round 11 verbatim except the A-fragment dedup** (Finder's Waste 1):
+- A fragments are double buffered **per k16 step** (`a0`/`a1`, 16 registers) instead of round 11's 32-register `afr[4][2][4]` batch buffer that ptxas re-issued (240 instead of 160 LDSM per SM-chunk).
+- Steps `4i`, `4i+1` are issued at batch start; steps `4i+2`, `4i+3` refill the slot their predecessor's mma just released (WAR-safe, 4 mma of cover), so each of the 16 `(m-tile, k-step)` `ldmatrix.x4` per pair is issued exactly once.
+- mma keep the identical `(mt,nt) = (0,0),(0,1),(1,0),(1,1)` order and identical `b[nt][ks]` operands; weight `LDS.128` still one batch ahead of `deq_w`.
+
+Untouched: k order, `ga`/`gb` split, `deq_pair`, `fmaf(sx, ga+gb, acc)` fold, stage bookkeeping (`par ? …` kept), `cp_wait<1>`, one commit group per chunk, `__syncwarp()` before the mid-pair prefetch, 91,648 B dynamic shared, layouts, tiling, epilogue, both interfaces and the literal kernel name.
+
+Wastes 2 and 3 (copy predicates, address math) are deliberately **not** in this version — with two repairs left, the 4-chunk macro/tail restructure is too risky to retry untested.

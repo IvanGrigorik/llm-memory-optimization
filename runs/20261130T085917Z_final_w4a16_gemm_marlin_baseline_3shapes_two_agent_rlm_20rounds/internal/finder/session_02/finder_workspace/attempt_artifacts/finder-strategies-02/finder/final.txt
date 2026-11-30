@@ -1,0 +1,12 @@
+`answer.json` written (9,337 B, 8 strategies, schema-valid) in my working directory. Note: the older session_01 copy of that path is no longer writable (the file is owned by the previous session), so the final answer lives at the current session's `finder_workspace/answer.json`.
+
+The 8 strategies present in **round 16** (the fastest correct kernel, 1.055x), most important first:
+
+1. **Uniform single-strip grid: no cross-block exchange** (round 6, *Global atomics and cross-block exchange*) — `blocks = min(prob_n/thread_n, sms)` = 86 makes `iters == k_tiles`, so `slice_count == 1` and `global_reduce`/`barrier_acquire`/`barrier_release` are never entered; no locks, fences, spin, or FP16 C round-trip, and no idle blocks (round-0 profile: 4 of 142 blocks at 0 work, `sm__cycles_active.min` 97.3% below average).
+2. **Per-block-contiguous weight repack** (round 7, *new*) — `prepare` permutes `packed_w` so strip *j* is one contiguous `k*64`-byte run (`j*(rg*64) + (r/8)*512 + (r%8)*64`), and the kernel's B indices use `b_sh_stride`/`threads`/`slice_col*strip`; lifted DRAM from 781.7 GB/s (85.9%) to 804 GB/s (88.4%) on a stream that is 96.8% of all traffic.
+3. **Deeper k tile: `thread_k = 128` for m>16** (round 3, *Producer-consumer conflicts*) — makes `group_blocks/thread_k_blocks == 1`, so the round-0 group-split patch `__syncthreads()` compiles out: one barrier per 128-k tile instead of two per 64-k tile.
+4. **Narrow n tile: `thread_n 256→128` for m>16** (round 5, *Producer-consumer conflicts*) — halves the k-split (`red_off = 1`, 3 barriers instead of 12) and keeps 4 stages at 99,328 B.
+5. **Per-instantiation cp.async issue order** (round 10, *Producer-consumer conflicts*) — `constexpr bool b_first = (thread_m_blocks > 1)` orders B,S,A for m>16 and A,B,S for m≤16 inside one commit group.
+6. **Scale fragment loaded once per pipe** (round 16, *new*) — `FragS frag_s_cur[4]` loaded at `k % 2 == 1`, halving scale shared-memory reads feeding the dequant chain.
+7. **Per-instantiation stage count + exact smem** (round 13, *new*) — `smem_bytes<TM,TN,TK,ST>()` feeds both the attribute and the launch; 3 stages/37,632 B for m≤16, 4 stages for m>16.
+8. **Kernel attributes set once, outside the timed launch** (round 1, *new*) — `set_smem_attr` guarded by a function-local `static bool`, leaving one `cudaLaunchKernel` per call.

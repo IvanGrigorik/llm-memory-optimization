@@ -127,8 +127,10 @@ def _compare(actual: Any, expected: Any, atol: float, rtol: float, location: str
         return f"{location}: outputs must be numeric arrays/objects"
     if not math.isfinite(actual) or not math.isfinite(expected):
         return f"{location}: nonfinite output rejected"
-    if isinstance(expected, int):
-        return None if type(actual) is int and actual == expected else f"{location}: integer value/type mismatch ({actual} != {expected})"
+    # Exact for integer outputs. A float output that happens to be whole prints like an integer, so a whole value
+    # on one side only is still compared within the tolerance.
+    if isinstance(expected, int) and isinstance(actual, int):
+        return None if actual == expected else f"{location}: integer value mismatch ({actual} != {expected})"
     error = abs(actual - expected)
     allowance = atol + rtol * abs(expected)
     return None if error <= allowance else f"{location}: actual={actual}, reference={expected}, abs_error={error}, allowed={allowance}"
@@ -273,8 +275,8 @@ def sanitize(harness: Harness, binary: str, config: dict) -> dict[str, Any]:
     mode = config.get("sanitizer", "required")
     if mode == "off":
         return {"status": "skipped", "message": "Sanitizer explicitly disabled in configuration", "checks": []}
-    if mode != "required":
-        return {"status": "failed", "message": "sanitizer must be required or off", "checks": []}
+    if mode not in ("required", "memcheck"):
+        return {"status": "failed", "message": "sanitizer must be required, memcheck or off", "checks": []}
     executable = shutil.which("compute-sanitizer")
     if not executable:
         return {"status": "failed", "message": "Required compute-sanitizer was not found on PATH", "checks": []}
@@ -283,7 +285,8 @@ def sanitize(harness: Harness, binary: str, config: dict) -> dict[str, Any]:
         return {"status": "failed", "message": "Sanitizer requires declared correctness cases", "checks": []}
     binary_path = Path(binary).resolve()
     selected = [("memcheck", case) for case in cases]
-    selected.extend((tool, cases[-1]) for tool in ("racecheck", "synccheck"))
+    if mode == "required":  # "memcheck": memory checks only, for a starting kernel that racecheck itself rejects.
+        selected.extend((tool, cases[-1]) for tool in ("racecheck", "synccheck"))
     checks = []
     timeout = float(config.get("timeouts", {}).get("check", 30))
     for index, (tool, case) in enumerate(selected):

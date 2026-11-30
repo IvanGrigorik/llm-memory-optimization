@@ -1,0 +1,879 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "complete",
+  "spec": {
+    "id": "memory_w4a16_gemm_marlin",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/w4a16_gemm_marlin",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "m1_n11008_k4096_seed7",
+        "size": 11001,
+        "seed": 7
+      },
+      {
+        "id": "m16_n11008_k4096_seed7",
+        "size": 11016,
+        "seed": 7
+      },
+      {
+        "id": "m64_n11008_k4096_seed7",
+        "size": 11064,
+        "seed": 7
+      },
+      {
+        "id": "tiny_m1_n256_k128_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "m3_n512_k256_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "m16_n768_k1024_seed13",
+        "size": 16,
+        "seed": 13
+      },
+      {
+        "id": "m64_n2048_k4096_seed17",
+        "size": 64,
+        "seed": 17
+      },
+      {
+        "id": "m33_n1024_k512_seed19",
+        "size": 33,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "m1_n11008_k4096",
+        "size": 11001,
+        "seed": 23
+      },
+      {
+        "id": "m16_n11008_k4096",
+        "size": 11016,
+        "seed": 23
+      },
+      {
+        "id": "m64_n11008_k4096",
+        "size": 11064,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "w4a16_gemm_kernel",
+    "atol": 33.0,
+    "rtol": 0.0,
+    "description": "GEMM with 4-bit weights: y[m][11008] = x[m][4096] (FP16) times int4 weights with one FP16 scale per 128 weights (22 MiB packed weights), FP16 output, timed at m = 1, 16 and 64. The starting kernel is the Marlin expert kernel; the task is to make it faster on all three shapes.",
+    "provenance": "Project-owned driver (benchmarks/memory). The starting kernel is Marlin (IST-DASLab/marlin, commit 1f25790, Apache-2.0), an expert W4A16 kernel, placed behind this benchmark's interface with its kernel template named w4a16_gemm_kernel.",
+    "contract": {
+      "interface": "Two functions. prepare_w4a16_weights(const unsigned int* qweight, const __half* scales, unsigned int* packed_w, __half* packed_s, int n, int k, cudaStream_t stream) runs once per process before any launch and is not timed. launch_w4a16_gemm(const __half* x, const unsigned int* packed_w, const __half* packed_s, __half* y, int m, int n, int k, cudaStream_t stream) is timed and receives only the prepared buffers.",
+      "semantics": "y[r][c] = sum over kk < k of x[r][kk] * W[c][kk], with W[c][kk] = (((qweight[c * (k/8) + kk/8] >> (4 * (kk % 8))) & 15) - 8) * scales[c * (k/128) + kk/128]. x is [m][k] row-major, qweight is [n][k/8] uint32 (8 nibbles per word, low nibble first), scales is [n][k/128], y is [m][n] row-major. packed_w has the same size as qweight (n * k / 8 uint32) and packed_s the same size as scales (n * k / 128 halves); prepare_w4a16_weights may store the weights and scales in them in any layout and order. The starting kernel (Marlin) repacks them in prepare_w4a16_weights.",
+      "dtype": "x, scales and y are FP16; qweight packs unsigned 4-bit values. x may hold any finite FP16 values of any magnitude. An output passes if it equals the exact sum rounded once to FP16, or if its error is at most sum_k |x * w| / 1024.",
+      "supported_sizes": "Group size 128 is fixed; k is a multiple of 128 (up to 4096), n is a multiple of 256, m is 1 to 64. Timed: (m, n, k) = (1, 11008, 4096), (16, 11008, 4096) and (64, 11008, 4096); the speedup is the geometric mean over the three. Correctness also covers (1, 256, 128), (3, 512, 256), (16, 768, 1024), (64, 2048, 4096) and (33, 1024, 512). size selects the workload from the driver's fixed table; m, n and k are passed at run time.",
+      "observable_outputs": "Every output is checked against a CPU sum, y is NaN-filled first, and inputs must be unchanged. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch, two warmups then timed launches, median. Before every launch the driver overwrites a buffer twice the L2 size, outside the timed interval, so each launch starts with a cold L2. prepare_w4a16_weights, allocation and input generation are excluded.",
+      "cache_policy": "The 22 MiB of packed weights would fit in the 96 MiB L2, but the L2 is cleared before every launch, so weights always come from DRAM.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls prepare_w4a16_weights once and launch_w4a16_gemm on a non-default stream, and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define prepare_w4a16_weights, launch_w4a16_gemm and w4a16_gemm_kernel and include its own headers.",
+      "restrictions": "Only kernel.cuh may change. Preserve both interfaces and the literal w4a16_gemm_kernel name of the main kernel. prepare_w4a16_weights may use host code, device kernels and temporary memory, but its result must depend only on qweight, scales, n and k, and it must leave qweight and scales unchanged. launch_w4a16_gemm may launch several kernels and keep a small scratch buffer allocated once, but nothing computed from x may carry over between calls, and all work stays on the supplied stream. Do not call cuBLAS, CUTLASS, CUB, Thrust or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, and do not special-case particular input values or distributions."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_w4a16_gemm_marlin.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "api_key_env": "DEEPINFRA_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 196608,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 10,
+        "initial_delay_seconds": 5,
+        "delay_step_seconds": 15,
+        "max_delay_seconds": 120
+      },
+      "input_cost_per_million": 0.098,
+      "output_cost_per_million": 0.294
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "memcheck",
+    "mode": "profiler_guided",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": true
+    },
+    "method": "two_agent",
+    "agent_steps": {
+      "finder": 60,
+      "fixer": 60,
+      "single_agent": 150
+    },
+    "rlm": {
+      "enabled": true,
+      "persistent_finder": true,
+      "report_strategies": true,
+      "kernel_python": ".rlm-kernel/bin/python",
+      "context_window": 524288
+    },
+    "limits": {
+      "max_rounds": 20,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 2,
+      "batches": 1,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "74a7eb41c49e276c635e5200510381792b5a45d1bf3a7a737d02a102cf3061fe"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_00/source",
+    "source_hash": "ccfb88bdbbee5e3f5385570fbf424cb0111546a090399f13de1eb3121743542f"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_00/source",
+      "source_hash": "ccfb88bdbbee5e3f5385570fbf424cb0111546a090399f13de1eb3121743542f",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_global-atomics-and-cross-block-exchange+producer-consumer-conflicts+hoisted-launch-attribute-setup",
+      "strategies": [
+        "Global atomics and cross-block exchange",
+        "Producer-consumer conflicts",
+        "Hoisted launch-attribute setup"
+      ],
+      "base_round": 0,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 0 -> this round, three changes (only kernel.cuh):\n1) CHANGE 1: for prob_m <= 16, blocks = min(prob_n/thread_n, sms) in marlin_cuda. Verified by simulation that (1,11008,4096) -> 86 blocks, iters = k_tiles = 32, and every block gets slice_row=0, slice_col_par=blockIdx.x, slice_count=1, slice_idx=0; same for (1,256,128)/(3,512,256)/(16,768,1024) (2/4/6 blocks). No block is idle and no block has zero work; global_reduce/barrier_acquire/barrier_release are never entered, so no lock traffic, fence, spin or extra FP16 C round-trip. Slice bookkeeping and the locks workspace are untouched (locks now unused).\n2) CHANGE 2: CALL_IF takes a 5th stage-count parameter; (1,8,8,-1) and (1,8,8,8) use STAGES_SMALL = 6 (12544 B/stage -> 75264 B, under the existing 96 KB attribute), all other instantiations keep 4. In-flight cp.async groups go 2 -> 4 (24 -> 48 KB/block), which cuts the barrier/long-scoreboard stall. Pipeline code unchanged (generic in stages).\n3) CHANGE 3: cudaFuncSetAttribute moved into a template helper with a function-local static bool, called from CALL_IF, so it runs once per instantiation instead of before every timed launch. No data carried between calls.\nprob_m > 16 path (m=64 -> 4,16,4, blocks = sms) functionally unchanged. No __launch_bounds__ added; occupancy was already 1 block/SM (130 regs x 256 threads), and 75264 B smem still allows 1 block/SM, so the deeper pipeline costs no occupancy and 0 spills. Per-shape timings are not observable from here (no GPU/compiler in the sandbox), so I cannot report m=1/m=16/m=64 times or the new register count; the change that would be dropped first if it lost is CHANGE 2, since CHANGE 1 removes the dominant barrier+exchange cost.",
+      "error": null,
+      "ms": 0.0429439992,
+      "speedup_vs_baseline": 1.0094823593548552,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_01/attempt-1/source",
+      "source_hash": "a9703ef5f001c4168b0e591dbc003b5da558a1ae72a56af51155eec32ddb18db",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_01/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0429439992,
+          "speedup_vs_baseline": 1.0026080663675123
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0260416912623815
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0511999987,
+          "speedup_vs_baseline": 1.0
+        }
+      }
+    },
+    {
+      "round": 2,
+      "name": "round_02_producer-consumer-conflicts+per-stage-scale-ring-drop-inner-loop-barrier",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Per-stage scale ring (drop inner-loop barrier)"
+      ],
+      "base_round": 1,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Repair of attempt 1 (correctness, g = 2 shapes only: m64 and the m33 shape). The scale-ring copy read `s_gl_rd` before the group advance, so every second k tile fetched the NEXT group's scales; on small-n shapes the last tile of a slice read one group past packed_s (OOB -> kernel aborted, outputs left NaN). Fix: copy first, then advance when the just-copied tile ends a group (s_tile counts tiles fetched in the current slice, reset in start_pipes):\n  if (group_blocks != -1) {\n    constexpr int s_group_tiles = (group_blocks == -1) ? 1 : (group_blocks / thread_k_blocks);\n    int4* sh_s_stage = sh_s + s_sh_stage * pipe;\n    if (s_sh_wr_pred) cp_async4_stream(&sh_s_stage[s_sh_wr], &s[s_gl_rd]);\n    s_tile++;\n    if (s_group_tiles == 1 || (s_tile % s_group_tiles) == 0) s_gl_rd += s_gl_rd_delta;\n  }\nfetch_to_registers now reads `sh_s + s_sh_stage * pipe`; the patch __syncthreads() in the main loop stays deleted; STAGES_BIG = 5 for (4,16,4,8) kept (84480 B smem, 1 block/SM). m1/m16 (s_group_tiles == 1) are bit-identical to round 1: copy then advance every tile, slot index pipe. prepare, CALL_IF list, grid sizing, the group_blocks == -1 path and the reductions are unchanged.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 0.948681241729307,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_02/attempt-2/source",
+      "source_hash": "da9689987b8978691d9a1a530f02b8dbf11f074ea1998d125ff35d5cf52e8032",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_02/attempt-2/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0007440522745354
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0614399984,
+          "speedup_vs_baseline": 0.833333333875868
+        }
+      }
+    },
+    {
+      "round": 3,
+      "name": "round_03_producer-consumer-conflicts+barrier-amortization-via-deeper-k-tile-thread-k-64-128",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Barrier amortization via deeper k-tile (thread_k 64->128)"
+      ],
+      "base_round": 1,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Built on round 1 (not round 2). Only kernel.cuh changed. prob_m > 16 path now uses thread_k = 128 / thread_n = 256 -> thread_k_blocks = 8, so group_blocks/thread_k_blocks == 1: the group-split patch __syncthreads compiles out and there is exactly ONE block barrier per 128-wide k tile (10 tiles/block instead of 20, 1 barrier each instead of 2). New CALL_IF entries (2,16,8,8),(3,16,8,8),(4,16,8,8) with STAGES_K128 = 3; a new `smem_bytes<TM,TN,TK,ST>` template computes the exact dynamic smem per instantiation and is used for both cudaFuncSetAttribute and the launch. Expected (4,16,8,8): a_sh_stage 1024, b_sh_stage 1024, s_sh_stage 32 int4, a_sh_wr_iters 4, b_sh_wr_iters 4, a_sh_rd_delta_o 4, a_sh_rd_delta_i 256, red_off 1, SMEM = 3*2080*16 = 99,840 B (87,552 B for (3,16,8,8), 75,264 B for (2,16,8,8)); 1 block/SM, no __launch_bounds__, ~180-200 regs, no spills expected. m1/m16 (1,8,8,*) with 6 stages and their grid sizing are untouched; prepare, packed layouts, reductions and the scale code are unchanged. No thread_k=256 (would divide by zero); (3,16,4,*)/(4,16,4,*) kept but unreachable.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 1.0012433953532534,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_03/attempt-1/source",
+      "source_hash": "75bdecf3f3c0e9dea728447229d65b7dbfd55b1a264be5c3f397c1d23fdafc35",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_03/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0522239991,
+          "speedup_vs_baseline": 0.9803921488655203
+        }
+      }
+    },
+    {
+      "round": 4,
+      "name": "round_04_host-launch-path-overhead-removal-cache-device-config+one-time-kernel-attribute-setup-in-prepare",
+      "strategies": [
+        "Host launch-path overhead removal (cache device config)",
+        "One-time kernel attribute setup in prepare"
+      ],
+      "base_round": 1,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Host-only change on top of round 1; device code byte-identical (verified by diff: the kernel body, CALL_IF list, stage counts, grid sizing, scale fetch, reductions and prepare's packing are untouched).\nAdded file-scope `struct launch_cfg {int dev; int sms;}` with `cfg()` (function-local static, init {-1,-1}). prepare_w4a16_weights now does cudaGetDevice + cudaDeviceGetAttribute(MultiProcessorCount) once and calls set_smem_attr<...>() for all ten CALL_IF instantiations ((1,8,8,-1/8) STAGES_SMALL=6 and the eight (1..4,16,4,-1/8) STAGES=4 ones) before any launch. launch_w4a16_gemm passes cfg().dev, cfg().sms and constants thread_k=-1, thread_n=-1, max_par=16; removed cudaGetDevice and the four getenv calls (env_int helper deleted). In marlin_cuda the device-attribute fallback is now `if (sms <= 0)`, never taken; the thread_k/thread_n selection, per-call stripe math, iters and parallel loop are unchanged, and the static-bool guard inside set_smem_attr stays as a safety net.\nCUDA runtime calls per timed call: launch_w4a16_gemm = 0 before marlin_cuda; marlin_cuda = exactly one cudaLaunchKernel (the <<<>>> in CALL_IF), no attribute call, no getenv, no device query, no stream/event query, no sync. cfg() is a plain static read.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 1.0082404453794418,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_04/attempt-1/source",
+      "source_hash": "90a9d1de76bae964158ad214c905c07e93488c525ea4a366298542f44bc99522",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_04/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0249256105254299
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0511999987,
+          "speedup_vs_baseline": 1.0
+        }
+      }
+    },
+    {
+      "round": 5,
+      "name": "round_05_producer-consumer-conflicts+barrier-amortization-via-deeper-k-tile-thread-k-64-128+shallow-split-k-thread-n-256-128-cuts-reduce-depth-4-2",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Barrier amortization via deeper k-tile (thread_k 64->128)",
+        "Shallow split-K: thread_n 256->128 cuts reduce depth 4->2"
+      ],
+      "base_round": 1,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 1 -> this round, prob_m > 16 path only (only kernel.cuh changed). Config else-branch is now thread_k = 128, thread_n = 128 (was 64/256): group_blocks/thread_k_blocks = 1, so the round-0 group-split patch __syncthreads() compiles out (one block barrier per 128-wide k tile, 16 tiles/block instead of 2 barriers per 64-wide tile), and the k-split drops 4 -> 2 warps, halving the shared-memory reduce tree and the cross-block slice chain. New CALL_IF entries (2,8,8,8),(3,8,8,8),(4,8,8,8) with STAGES_K128 = 4; a constexpr smem_bytes<TM,TN,TK,ST>() now supplies both cudaFuncSetAttribute and the launch smem size. Verified constexprs for (4,8,8,8): a_sh_stride 16, a_sh_stage 1024, b_sh_stride 64, b_sh_stage 512, s_sh_stage 16, a_sh_wr_iters 4, b_sh_wr_iters 2 (>=2, so the fetch never stalls), a_sh_rd_delta_o 8, a_sh_rd_delta_i 256, red_off 2 (valid 4-way tree over k-groups), g = 1. SMEM = 4*1552*16 = 99,328 B (82,944 for (3,8,8,8), 66,560 for (2,8,8,8)); 99,328 + 1,024 driver = 100,352 <= 102,400 per SM, 1 block/SM, no __launch_bounds__. The (1,8,8,-1)/(1,8,8,8) instantiations (6 stages, 75,264 B), the m<=16 grid sizing, prepare's packing, the scale fetch, the patch source lines, the reductions and both interfaces are untouched. The old (m,16,4,*) entries remain (unreachable). Tuning: stage depth kept at 4, i.e. 4x24.8 KB in flight.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 1.0115919169010599,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_05/attempt-1/source",
+      "source_hash": "3942e7549e4e82c04388ba7e59aa4bc664ac9a0de3ee70e59027e39a25dc7739",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_05/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0316220042663364
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.05102399925,
+          "speedup_vs_baseline": 1.0034493464367162
+        }
+      }
+    },
+    {
+      "round": 6,
+      "name": "round_06_global-atomics-and-cross-block-exchange+uniform-single-strip-grid-for-m-16-86-blocks-no-k-split",
+      "strategies": [
+        "Global atomics and cross-block exchange",
+        "Uniform single-strip grid for m>16 (86 blocks, no K-split)"
+      ],
+      "base_round": 5,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 5 -> this round: ONE host-side change in marlin_cuda, device kernel byte-identical (diff touches only the grid sizing block). `int blocks = sms;` plus the `if (prob_m <= 16)` special case became a single unconditional rule applied after the shape guard: n_strips = prob_n / thread_n; blocks = min(n_strips, sms), clamped to >= 1. thread_k/thread_n selection (128/128), thread_m_blocks/parallel loop, CALL_IF list, stages ((1,8,8,*) 6 stages, (*,8,8,8) 4 stages, 99,328 B), scale fetch, reductions, prepare and both interfaces are untouched. Simulated stripe math (blocks, iters/k_tiles, slice_count) for every shape: (1,11008,4096) 86, 32/32, 1; (16,11008,4096) 86, 32/32, 1; (64,11008,4096) 86, 32/32, 1; (1,256,128) 2, 1/1, 1; (3,512,256) 4, 2/2, 1; (16,768,1024) 6, 8/8, 1; (64,2048,4096) 16, 32/32, 1; (33,1024,512) 8, 4/4, 1. So slice_row == 0, slice_col_par == blockIdx.x, slice_idx == 0 and slice_count == 1 everywhere: m64 no longer enters barrier_acquire/global_reduce/barrier_release (lock, fence, spin, FP16 C round trip through L2 gone) and no block is idle. m64 correctness-only shapes use fewer SMs (16 and 8) but stay correct; B traffic stays 22.54 MB for m64 (86 blocks x one strip each). No __launch_bounds__, still exactly one cudaLaunchKernel per timed call, locks workspace left allocated and unused.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 1.0379091518928925,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_06/attempt-1/source",
+      "source_hash": "a9e960ad329dd2e0fa6629bbc781eb6ef1fb1dacbbd9b9bd76bdcc4f87209bf1",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_06/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.028645834695725
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.047104001,
+          "speedup_vs_baseline": 1.0869564710649526
+        }
+      }
+    },
+    {
+      "round": 7,
+      "name": "round_07_per-block-contiguous-weight-repack-in-prepare+sequential-per-block-dram-streams-8-kb-bursts",
+      "strategies": [
+        "Per-block-contiguous weight repack in prepare",
+        "Sequential per-block DRAM streams (8 KB bursts)"
+      ],
+      "base_round": 6,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 6 -> this round: only the packed B layout (prepare) plus 5 B-addressing lines / the post-slice block in w4a16_gemm_kernel. Stages, thread_k/thread_n, grid rule, scales, A path, reductions, write_result and mma/dequant untouched. Both config branches still select thread_k=128 / thread_n=128, so thread_n_blocks=thread_k_blocks=8 everywhere; the old (m,16,4,*) CALL_IF entries stay unreachable.\n\nRepack (prepare_w4a16_weights, after `out` is built): rg=k/16, nblk=n/128, strip=rg*64 int4 = k*64 B;\nfor j<nblk: for r<rg: memcpy(dst4 + j*strip + (r/8)*512 + (r%8)*64, src4 + r*(n/2) + j*64, 64*sizeof(int4)); then cudaMemcpy out2 to packed_w (same nw*4 bytes). NOTE the one deviation from Finder's snippet: the strip base is j*(rg*64), not j*(rg*512) -- rg*512 int4 per strip would be 8x the buffer (and nblk*rg*512 = 4*nw); with rg*64 the buffer is exactly nw and equals the old size. Chunk granularity (64 int4 = 1024 B) and the (r/8)*512 + (r%8)*64 intra-strip order are exactly as instructed.\n\nNew B addressing (final text):\n  int b_gl_rd_delta_o = b_sh_stride * thread_k_blocks; // one 128-k tile of the strip (== b_sh_stage)\n  int b_gl_rd_delta_i = b_sh_stride * (threads / b_sh_stride); // == threads\n  int b_gl_rd = b_sh_stride * (threadIdx.x / b_sh_stride) + (threadIdx.x % b_sh_stride);\n  b_gl_rd += slice_col * (b_sh_stride * thread_k_blocks * k_tiles);\n  b_gl_rd += b_gl_rd_delta_o * slice_row;\n(b_gl_stride deleted; the constexpr b_sh_* block stays after these lines since it only uses template params.) Post-slice block:\n  for (int i = 0; i < b_sh_wr_iters; i++) B_ptr[i] = B + b_gl_rd_delta_i * i + b_sh_stride*(threadIdx.x/b_sh_stride) + (threadIdx.x % b_sh_stride) + slice_col * (b_sh_stage * k_tiles);\n(the old b_sh_stride - delta_o*k_tiles bump and the slice_col==0 fixup are gone). The prologue B_ptr loop and B_ptr[i] += b_gl_rd_delta_o in fetch_to_shared are unchanged.\n\nConstants, identical for (1,8,8,8) and (4,8,8,8) since both use TN=TK=8, threads=256: b_sh_stride=64 int4 (1024 B), b_sh_stage=512 int4 (8192 B), b_sh_wr_iters=2, b_gl_rd_delta_o=512 int4 (8192 B), b_gl_rd_delta_i=256 int4 (4096 B), b_gl_rd=threadIdx.x. A block's 8 chunks per k-tile sit at 256i+64g = 0,64,...,448 and consecutive k-tiles are adjacent, so block j streams its contiguous j*k*64 .. (j+1)*k*64 bytes (256 KB at k=4096) sequentially; slice_col*k*4 int4 is the only per-strip offset. Verified by index simulation that the 512 int4 of each k-tile map linearly onto the shared tile (256i + 64g + tx%64 == b_sh_wr_delta*i + b_sh_wr), so shared memory layout, stage counts (6 for (1,8,8,*), 4 for (m,8,8,8)), smem sizes (75,264 / 99,328 B) and the one-launch path are unchanged. #include <cstring> added for memcpy.",
+      "error": null,
+      "ms": 0.042208001,
+      "speedup_vs_baseline": 1.047474480282549,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_07/attempt-1/source",
+      "source_hash": "945b1ee1018e0c5c1127c753a4091f978327f63156707f195a8a3b17ebfd949d",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_07/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.042208001,
+          "speedup_vs_baseline": 1.0189537215941593
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0245535843881621
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.047104001,
+          "speedup_vs_baseline": 1.100883128802583
+        }
+      }
+    },
+    {
+      "round": 8,
+      "name": "round_08_producer-consumer-conflicts+synchronous-a-staging-frees-prefetch-depth-for-b",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Synchronous A staging frees prefetch depth for B"
+      ],
+      "base_round": 7,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Repair of attempt 1 (all shapes wrong from output 0). Cause: I had predicated off fetch_a at pipe == stages-1 as a \"dead store\" - it is not dead, it fills slot 0 with tile `stages`, exactly what the next window's pipe = 0 reads (a_gl_rd advances by `stages` after the pipe loop; start_pipes is not called between windows). A slot/sim model over k_tiles 1..39 confirms the current code is consistent for every window count and that the suppressed-store version breaks at each window start.\n\nKept from Finder: sh_a = sh (2*a_sh_stage), sh_b = sh_a + 2*a_sh_stage, sh_s = sh_b + stages*b_sh_stage; smem_bytes<>() = 2*A + ST*(B+S) -> (1,8,8,8) 58,880 B, (2/3/4,8,8,8) 67,072/75,264/83,456 B, all <= 101,376. STAGES_K128 4->6, STAGES_SMALL 6; m<=16 now uses SMEM_SMALL_M1.\n\nfetch_a(slot,tile,pred): int4 v = {0,0,0,0}; if (a_sh_wr_pred[i]) v = A[a_gl_rd_delta_i*i + a_gl_rd + a_gl_rd_delta_o*a_tile]; sh_a_stage[a_sh_wr_trans[i]] = v. fetch_to_shared keeps B+scales+fence. start_pipes: for(i<stages-1) fetch_to_shared(i,i,..); fetch_a(0,0,..); no a_gl_rd pre-advance. Loop: fetch_to_shared((pipe+stages-1)%stages,pipe,slice_iters>=stages); fetch_a((pipe+1)%A_SLOTS, pipe+1, slice_iters>=2). fetch_to_registers slot pipe%A_SLOTS; post-loop += stages and cp_async_wait<stages-2> unchanged. A exactly one tile ahead; stages even; no __launch_bounds__, 1 block/SM, grid rule untouched.",
+      "error": null,
+      "ms": 0.0450560004,
+      "speedup_vs_baseline": 0.8849774672208297,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_08/attempt-2/source",
+      "source_hash": "e10410bf489dd73afd5f62260b2f8107fa54148caa8303e67043d6d78b68bb64",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_08/attempt-2/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0450560004,
+          "speedup_vs_baseline": 0.9545454394127714
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0481280014,
+          "speedup_vs_baseline": 0.9148935904078493
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0645119995,
+          "speedup_vs_baseline": 0.7936507796506912
+        }
+      }
+    },
+    {
+      "round": 9,
+      "name": "round_09_b-first-cp-async-issue-order+rollback-of-round-8-synchronous-a-staging",
+      "strategies": [
+        "B-first cp.async issue order",
+        "Rollback of round-8 synchronous A staging"
+      ],
+      "base_round": 7,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Started from round 7's kernel.cuh verbatim (nothing from round 8) and made exactly ONE change: the statement order inside fetch_to_shared. B's cp.async (DRAM-bound, 8 KB/tile) is now issued first, then the scale copy, then A's cp.async (L2-resident, 16 KB/tile) last - all in the same commit group and the same fence, so group count, pipeline depth, slot indices and cp_async_wait<stages-2> are untouched.\n\nVerified by diff against round 7: the only hunks are inside/above the fetch_to_shared lambda (plus 3 explanatory comment lines). No A_SLOTS, no fetch_a, no pipe%A_SLOTS, the `a_gl_rd += a_gl_rd_delta_o*(stages-1)` pre-advance, the single `fetch_to_shared((pipe+stages-1)%stages, pipe, slice_iters>=stages)` call site, `int4* sh_a_stage = sh_a + a_sh_stage*pipe` in fetch_to_registers, sh_a=sh / sh_b=sh_a+stages*a_sh_stage / sh_s=sh_b+stages*b_sh_stage, the register-path ldsm4/B-fragment order, B repack and the 5 B-addressing lines are all round 7 as-is. No __launch_bounds__.\n\nStages/smem per instantiation (thread_k=thread_n=128 everywhere, threads=256):\n(1,8,8,-1) and (1,8,8,8): STAGES_SMALL=6, per stage A 256 + B 512 + S 16 int4 = 12,544 B -> 75,264 B\n(2,8,8,8)/(3,8,8,8)/(4,8,8,8): STAGES_K128=4, per stage 1024+512+16 = 1,552 int4 = 24,832 B -> 66,560 / 82,944 / 99,328 B\n",
+      "error": null,
+      "ms": 0.04275199955,
+      "speedup_vs_baseline": 1.0447897350727158,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "51e0767d8d358bf67e531c967d3e46f52346b15a6765a625e6c721c8a3392d3b",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_09/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.04275199955,
+          "speedup_vs_baseline": 1.0067365352037667
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.046271998450000004,
+          "speedup_vs_baseline": 1.1065007005332832
+        }
+      }
+    },
+    {
+      "round": 10,
+      "name": "round_10_per-instantiation-cp-async-issue-order-template-selected+a-first-for-m-16-b-first-for-m-16",
+      "strategies": [
+        "Per-instantiation cp.async issue order (template-selected)",
+        "A-first for m<=16, B-first for m>16"
+      ],
+      "base_round": 9,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 9 -> this round: only fetch_to_shared changed. Added `constexpr bool b_first = (thread_m_blocks > 1);` in the kernel body (next to zero_accums) and factored the B / scale / A copies into three `[&]` lambdas copy_b/copy_s/copy_a defined inside fetch_to_shared; the body is now `if (pred) { if (b_first) {copy_b(); copy_s(); copy_a();} else {copy_a(); copy_b(); copy_s();} } cp_async_fence();`. All three copies stay in one commit group, one fence per tile, and each pointer (B_ptr bump, s_gl_rd advance) moves exactly once per tile, so the unused branch is folded away. b_first: true for (2,8,8,8)/(3,8,8,8)/(4,8,8,8) and for the unreachable (2/3/4,16,4,*); false for (1,8,8,-1)/(1,8,8,8) and (1,16,4,*). Nothing else changed (diff: one hunk plus 4 comment lines) - stages, smem, B repack, addressing, reductions, grid rule and both interfaces are round 9 verbatim; no __launch_bounds__.",
+      "error": null,
+      "ms": 0.0428959988,
+      "speedup_vs_baseline": 1.0424520070923673,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_10/attempt-1/source",
+      "source_hash": "b52e706dde9fcd194055ecd87bb3f5085c25c4f370cacc76085ac3f6b3918879",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_10/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0428959988,
+          "speedup_vs_baseline": 1.00261098711146
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.028273807395883
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.04614400115,
+          "speedup_vs_baseline": 1.098821065281635
+        }
+      }
+    },
+    {
+      "round": 11,
+      "name": "round_11_producer-consumer-conflicts+halve-the-m-16-tile-height-172-blocks-6-stages-2x-b-depth+straight-line-cp-async-issue-order-no-lambda-factoring",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Halve the m>16 tile height: 172 blocks, 6 stages, 2x B depth",
+        "Straight-line cp.async issue order (no lambda factoring)"
+      ],
+      "base_round": 10,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 10 -> this round, only kernel.cuh, big-m path only.\n\nNew first branch in marlin_cuda: if (prob_m > 32 && prob_m % 32 == 0 && thread_n_blocks == 8 && thread_k_blocks == 8 && group_blocks == 8) { par_m = prob_m/32; thread_m_blocks = 2; blocks = (prob_n/thread_n)*par_m; CALL_IF(2,8,8,8,STAGES_M2,SMEM_K128_M2); return 0; } -- prob_m passed unchanged. (64,11008,4096): blocks 172, kernel parallel 2, prob_m 32, iters 32 = k_tiles; simulated all 172 bids -> slice_row 0, slice_col_par = bid, slice_count 1, no dead block. (64,2048,4096): blocks 32, iters 32, same. prob_m 33 and <= 32 never enter.\n\nSTAGES_M2 = 6 for (2,8,8,8): stage 16,640 B, total 99,840 B, 1 block/SM, 2 B groups in flight. fetch_to_shared: lambdas removed, both orders written out in full, b_first unchanged.\n\nDeviation: the branch also needs group_blocks == 8, as (2,8,8,8) is valid only when group_blocks/thread_k_blocks == 1; other group sizes fall through to the untouched loop. set_smem_attr caches only cudaSuccess.\n\nUnchanged: prob_m <= 16 ((1,8,8,*) 6 stages/75,264 B, grid rule), (3,8,8,8), (4,8,8,8), m=33 path, repack, addressing, scales, reductions, interfaces, no __launch_bounds__.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 0.9538738537481085,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_11/attempt-1/source",
+      "source_hash": "4f99b48f0dc606f5e06057d33566c779295568e37ed3f1edb86f248aad668e09",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_11/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0604160018,
+          "speedup_vs_baseline": 0.8477224133358656
+        }
+      }
+    },
+    {
+      "round": 12,
+      "name": "round_12_producer-consumer-conflicts+deeper-b-prefetch-for-m-16-8-stages-100-352-b+rollback-of-round-11-tile-height-split",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Deeper B prefetch for m<=16 (8 stages, 100,352 B)",
+        "Rollback of round-11 tile-height split"
+      ],
+      "base_round": 10,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 10 kernel verbatim + one functional change: STAGES_SMALL 6 -> 8 for the m<=16 instantiation, with its smem size now from the existing smem_bytes<1,8,8,8>() (SMEM_SMALL = 100,352 B), passed to BOTH cudaFuncSetAttribute and the <<<>>> launch for CALL_IF(1,8,8,-1) and (1,8,8,8); the old 96 KB literal is unused there. Diff = 3 hunks (2 comments). Rollback confirmed: no prob_m>32 branch, no thread_m_blocks=2, no STAGES_M2; single `i += 4` loop, thread_m_blocks=4 for prob_m>16, blocks=min(prob_n/thread_n,sms)=86, prob_m unchanged, b_first=(thread_m_blocks>1) and the three-lambda fetch_to_shared as in round 10. Reachable instantiations (thread_k=thread_n=128, 256 threads): (1,8,8,-1)/(1,8,8,8) 8 stages = 100,352 B; (2,8,8,8) 4 = 66,560 B; (3,8,8,8) 4 = 82,944 B; (4,8,8,8) 4 = 99,328 B; unreachable (1..4,16,4,*) 4 = 43,008 B. No __launch_bounds__, one launch per call, interfaces and kernel name unchanged. m<=16 B in flight (8-2)*8,192 = 48 KB (was 32 KB), still 1 block/SM.",
+      "error": null,
+      "ms": 0.04291199895,
+      "speedup_vs_baseline": 1.0435918954106735,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_12/attempt-1/source",
+      "source_hash": "e0a5929446ea65699ea948ea543adf7f76094bf391217c5e78b0a111b983918b",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_12/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.04291199895,
+          "speedup_vs_baseline": 1.002237153997693
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0462239999,
+          "speedup_vs_baseline": 1.1076496800528939
+        }
+      }
+    },
+    {
+      "round": 13,
+      "name": "round_13_launch-cost-cut-3-stages-keeps-m-16-under-48-kb-smem+fixed-per-call-overhead-reduction",
+      "strategies": [
+        "Launch-cost cut: 3 stages keeps m<=16 under 48 KB smem",
+        "Fixed per-call overhead reduction"
+      ],
+      "base_round": 12,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 12 -> this round: ONE change, m <= 16 instantiation only. STAGES_SMALL 8 -> 3, so the (1,8,8,*) kernels request 37,632 B of dynamic shared memory (3 * 12,544 B; per stage A 4,096 + B 8,192 + S 256) instead of 100,352 B. That is below the default 49,152 B limit, so no opt-in carveout / L1-shared reconfiguration per launch. Both CALL_IF(1,8,8,-1) and CALL_IF(1,8,8,8) pass STAGES_SMALL and SMEM_SMALL = smem_bytes<1,8,8,3>() to cudaFuncSetAttribute and to the <<<>>> launch. Nothing else touched: ring indexing, wait_for_stage (cp_async_wait<stages-2> = wait_group(1)), b_sh_wr_iters = 2 (b_sh_stage 512 / 256), b_first = false, repack, addressing, scales, reductions, grid rule (86 blocks), no __launch_bounds__, one launch per call. Unchanged: (2,8,8,8) 4 stages/66,560 B, (3,8,8,8) 4/82,944, (4,8,8,8) 4/99,328, unreachable (1..4,16,4,*) 4/43,008. Verified the pipeline slot/parity model for stages 2,3,4,6,8 over slice lengths 1..128: no wrong-tile or premature read at 3 stages. Deviation: none; 3 stages exactly as instructed (not rounded to 4).",
+      "error": null,
+      "ms": 0.04257599825,
+      "speedup_vs_baseline": 1.0464597114024412,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_13/attempt-1/source",
+      "source_hash": "17dfb7fa638ec945cb1c4f548b69048ee05b4edbc0fc5f5b8c8d69856b362985",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_13/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.04257599825,
+          "speedup_vs_baseline": 1.0105223968530206
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0462239999,
+          "speedup_vs_baseline": 1.1076496800528939
+        }
+      }
+    },
+    {
+      "round": 14,
+      "name": "round_14_barrier-hoisting-batch-all-m-blocks-in-the-k-group-reduce+tail-barrier-reduction-12-3-syncthreads-for-m-64",
+      "strategies": [
+        "Barrier hoisting: batch all m-blocks in the k-group reduce",
+        "Tail-barrier reduction (12 -> 3 syncthreads for m=64)"
+      ],
+      "base_round": 13,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 13 -> this round: ONE change, inside thread_block_reduce only (3 hunks in that lambda plus a comment). The m_block loop was hoisted inside the log-reduction loop; each m_block owns its own RED_MB = b_sh_stride*16 = 1024 int4 = 16 KB region (base = RED_MB*m_block) of sh[], so one barrier per level serves all m_blocks. Barriers: TM=1 3 -> 3 (same indices, base=0); TM=2 6 -> 3; TM=3 9 -> 3; TM=4 (m64) 12 -> 3 (two in-loop plus the final readback barrier, kept because write_result reuses sh[]). Bound verified: one m_block touched exactly [0,1024) int4 before (level red_off writes [0,512)+[512,1024), level 1 reads both and writes [0,512), group 0 reads [0,512)), so regions cannot overlap. Footprint vs dynamic smem: 16/32/48/64 KB for TM=1/2/3/4 vs 37,632/66,560/82,944/99,328 B -> fits; pipeline drained first. Unchanged: fetch_to_shared, stages (3 small / 4 K128), thread_k=thread_n=128, grid rule, repack, scales, global_reduce (never entered), interfaces, kernel name, one launch per call, no __launch_bounds__.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 1.0430024844821535,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_14/attempt-1/source",
+      "source_hash": "4941d157684b931c6f35652c62bc07f9515cc323e4cff891f9a6ada8d482bafa",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_14/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.043154743604595
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0470720008,
+          "speedup_vs_baseline": 1.0876953991724099
+        }
+      }
+    },
+    {
+      "round": 15,
+      "name": "round_15_l2-256b-prefetch-hint-on-the-weight-stream+rollback-of-round-14-batched-reduce+m-16-stage-depth-4-3-74-496-b",
+      "strategies": [
+        "L2::256B prefetch hint on the weight stream",
+        "Rollback of round-14 batched reduce",
+        "m>16 stage depth 4 -> 3 (74,496 B)"
+      ],
+      "base_round": 13,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 13 kernel verbatim + 2 changes (kernel.cuh only).\n1) cp_async4_stream (B + scales; cp_async4_pred/A path untouched) now uses the cache_hint AND prefetch form (assembler accepted, no fallback needed):\n  asm volatile(\n    \"{\\n\"\n    \"   .reg .b64 p;\\n\"\n    \"   createpolicy.fractional.L2::evict_first.b64 p, 1.0;\"\n    \"   cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], %2, p;\\n\"\n    \"}\\n\" :: \"r\"(smem), \"l\"(glob_ptr), \"n\"(BYTES)\n  );\ncp-size stays 16, .cg kept, evict_first kept, constraints/immediate unchanged.\n2) (4,8,8,8) only: new STAGES_K128_M4 = 3 -> SMEM_K128_M4 = smem_bytes<4,8,8,3>() = 74496 B, passed to both cudaFuncSetAttribute and the <<<>>> launch via the existing helpers. I expect this to LOSE a little (round 3 lost 2% going 4->3 stages; only one 8 KB B group in flight), implemented as asked for the number.\nReachable instantiations (threads 256, thread_k = thread_n = 128): (1,8,8,-1) and (1,8,8,8) 3 stages / 37632 B; (2,8,8,8) 4 / 66560; (3,8,8,8) 4 / 82944; (4,8,8,8) 3 / 74496; unreachable (1..4,16,4,*) 4 / 98304 (SHARED_MEM).\nRound-14 reduction change is gone: thread_block_reduce is round 13's per-m_block loop. Untouched: name, interfaces, b_first lambda order, repack + 5 B-addressing lines, scales, patch barrier, grid rule, no __launch_bounds__, one launch.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 1.0216825355782857,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_15/attempt-1/source",
+      "source_hash": "ef5fab3a754b2a55835ce3b94a0123c978f0329c90698ccacddd539281754697",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_15/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0491520017,
+          "speedup_vs_baseline": 1.0416666041904046
+        }
+      }
+    },
+    {
+      "round": 16,
+      "name": "round_16_rollback-of-round-15-prefetch-hint-and-3-stage-m-16-depth+hoist-the-scale-fragment-load-out-of-the-k-sub-tile-loop",
+      "strategies": [
+        "Rollback of round-15 prefetch hint and 3-stage m>16 depth",
+        "Hoist the scale fragment load out of the k sub-tile loop"
+      ],
+      "base_round": 13,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Repair of attempt 1 (all shapes wrong from column 16 on). Cause: FragS is Vec<half2,1> (4 B), so my `FragS frag_s_cur;` was too small for the single 16-byte int4 scale load and j >= 1 read out of bounds. Fix: declare `FragS frag_s_cur[4];` (4 x half2 = 16 B, one per n sub-tile), load via `reinterpret_cast<int4*>(frag_s_cur)[0] = sh_s_stage[s_sh_rd];` and use `scale(frag_b0/b1, frag_s_cur[j], 0/1)`. The intended strategy is unchanged: the scale load now happens once per pipe (only when k % 2 == 1, after that pipe's wait_for_stage()) instead of once per k sub-tile, and both sub-tiles read it; g == 1 and b_sh_wr_iters == 2 for every instantiation, so both sub-tiles share the group.\nRound 13 is otherwise verbatim: cp_async4_stream keeps createpolicy.fractional.L2::evict_first.b64 + cp.async.cg.shared.global.L2::cache_hint (no .L2::256B), (4,8,8,8) stays 4 stages.\nStages/smem: (1,8,8,-1),(1,8,8,8) 3/37632 B; (2,8,8,8) 4/66560; (3,8,8,8) 4/82944; (4,8,8,8) 4/99328; unreachable (1..4,16,4,*) 4/98304. __syncthreads count/positions, frag_a/frag_b_quant parity, mma, dequant, thread_block_reduce (per-m_block), interfaces and kernel name untouched.",
+      "error": null,
+      "ms": 0.04211200025,
+      "speedup_vs_baseline": 1.0553105182352678,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_16/attempt-2/source",
+      "source_hash": "1c14d59145e0d6f4272fb87ad6cda4c5ac8c81997e2b3d875502cc1ba4834746",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_16/attempt-2/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.04211200025,
+          "speedup_vs_baseline": 1.021276582557961
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0357142545738998
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0460800007,
+          "speedup_vs_baseline": 1.1111110660204482
+        }
+      }
+    },
+    {
+      "round": 17,
+      "name": "round_17_wider-n-tile-for-m-16-halves-a-s-l2-traffic-43-blocks+shallower-k-group-reduce-for-m-16-4-way-2-way",
+      "strategies": [
+        "Wider n tile for m>16 halves A's L2 traffic (43 blocks)",
+        "Shallower k-group reduce for m>16 (4-way -> 2-way)"
+      ],
+      "base_round": 16,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Repair: the wide-n path read B as one contiguous 128-column strip, but a 256-column tile spans TWO strips of the packed layout, so weights were scrambled (all m>16 shapes wrong). B addressing is now strip-aware: b_gl_off(i) maps shared slot s = 256*i + tid to global strip h = (s % b_sh_stride)/64, row group ii = s / b_sh_stride, offset o = s % 64, i.e. B + h*(4*k) + ii*64 + o, with b_gl_rd_delta_o = thread_k_blocks*64 per k tile and block base slice_col*(b_sh_stage*k_tiles). Verified: distinct slots, exact expected set, and algebraically identical to round 16 for thread_n_blocks == 8, so the m<=16 path is byte-identical. Config kept: thread_k=64/thread_n=256 (Marlin warp tiling (tnb/4)*(tkb/2)=8), blocks = min(n/256,142): 43 for n=11008 (m1/m16/m64), 8 for 2048, 4 for 1024; iters = k_tiles (64, or 8 at k=512), slice_count 1 everywhere. Stages 6 (even is required, one group = 2 pipes): (2,16,4,8) 76,800 B, (3,16,4,8) 89,088, (4,16,4,8) 101,376. For (4,16,4,8): b_sh_wr_iters 2, a_sh_wr_iters 2, a_sh_rd_delta_o 4, red_off 1 (2-way reduce, 3 barriers).",
+      "error": null,
+      "ms": 0.0427839998,
+      "speedup_vs_baseline": 0.9122907360780237,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_17/attempt-2/source",
+      "source_hash": "32585e37a190e0f4290bde1301d61e9f7582bad98a2334e1a423f78a0d7876be",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_17/attempt-2/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0427839998,
+          "speedup_vs_baseline": 1.0086013685424522
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0696320012,
+          "speedup_vs_baseline": 0.7352940863058234
+        }
+      }
+    },
+    {
+      "round": 18,
+      "name": "round_18_grid-lockstep-weight-layout-k-tile-major-strips+rollback-of-round-17-wide-n-config",
+      "strategies": [
+        "Grid-lockstep weight layout: k-tile-major strips",
+        "Rollback of round-17 wide-n config"
+      ],
+      "base_round": 16,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 16 kernel verbatim except the packed-B inter-strip ordering (layout-only experiment).\n\nprepare_w4a16_weights final repack loop is now r-outer / j-inner with dst\n  memcpy(dst4 + (r/8)*(nblk*512) + j*512 + (r%8)*64, src4 + r*(n/2) + j*64, 64*sizeof(int4));\nsize unchanged (nw*4 B), inputs untouched.\n\nThree kernel lines changed:\n  int b_gl_rd_delta_o = n_tiles * (b_sh_stride * thread_k_blocks);\n  b_gl_rd += slice_col * (b_sh_stride * thread_k_blocks);\n  B_ptr[i] = B + b_gl_rd_delta_i*i + b_sh_stride*(threadIdx.x/b_sh_stride) + (threadIdx.x % b_sh_stride) + slice_col * b_sh_stage;\n(plus the 3 comment lines describing the layout).\n\nNumbers: b_sh_stride=64, thread_k_blocks=8 -> b_sh_stride*thread_k_blocks = 512 int4. n_tiles = prob_n/16/8 = n/128 = 86 for the timed shapes, so b_gl_rd_delta_o = 86*512 = 44032 int4 = 688 KB for BOTH (1,8,8,8) and (4,8,8,8) (thread_n_blocks = 8 in every reachable instantiation).\n\nVerified in Python (no GPU): the map (r,j,o)->slot is a bijection over nw/4 int4 for (256,256),(512,128),(512,256),(768,1024),(256,4096), and the set the kernel reads for (block j, k tile t, s in [0,512)) holds exactly source chunk (r = 8t + s/64, j, o = s%64) - identical content to round 16 at every kernel address, only the global ordering changed.\n\nUnchanged (diff-verified): stages (3 small / 4 K128), thread_k=thread_n=128, grid rule, scales, A path, reductions, interfaces, kernel name, one launch, no __launch_bounds__, no L2::256B.",
+      "error": null,
+      "ms": 0.0430079997,
+      "speedup_vs_baseline": 1.0438999586495639,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_18/attempt-1/source",
+      "source_hash": "8c49591afc889900f2c2ca15cf1fefa26151575a6a9794bddfb4c113ba5b3686",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_18/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0460800007,
+          "speedup_vs_baseline": 1.1111110660204482
+        }
+      }
+    },
+    {
+      "round": 19,
+      "name": "round_19_static-shared-memory-for-m-16-no-opt-in-no-dyn-smem+pin-l1-shared-carveout-once-in-prepare",
+      "strategies": [
+        "Static shared memory for m<=16 (no opt-in, no dyn smem)",
+        "Pin L1/shared carveout once in prepare"
+      ],
+      "base_round": 16,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 16 verbatim except the launch configuration (kernel.cuh only). 1) m<=16 instantiations now use STATIC shared memory: constexpr sh_int4 = stages*(a_sh_stage+b_sh_stage+s_sh_stage) (2352 int4), sh_static_int4 = (sh_int4*16<=49152)? sh_int4 : 0 (0 for m>16), __shared__ int4 sh_static[max(.,1)], extern __shared__ int4 sh_dyn[], int4* sh = (sh_static_int4>0)? sh_static : sh_dyn. sh_a/sh_b/sh_s, thread_block_reduce and write_result keep using `sh`. SMEM_SMALL is now 0: the (1,8,8,-1)/(1,8,8,8) launches pass 0 dynamic smem and set_smem_attr returns early (no opt-in). CALL_IF gained SMEMB_STATIC; the 2/3/4,8,8,8 entries keep their dynamic sizes. The unreachable (1,16,4,*) entries (43,008 B) were also set to 0/0, else they would have requested 96 KB dynamic on top of the static array. 2) set_carveout<...>(pct) pins PreferredSharedMemoryCarveout once in prepare: 67 for the two m<=16 kernels, 100 for (4,8,8,8). Static/dynamic: (1,8,8,-1),(1,8,8,8) static 37,632/0; (2,8,8,8) 66,560 dyn; (3,8,8,8) 82,944 dyn; (4,8,8,8) 99,328 dyn; unreachable (1,16,4,*) 43,008 static/0, (2/3/4,16,4,*) 51,200/59,392/67,584 dyn. No math, indexing, stage, grid, repack, scale or reduce change; one launch per call.",
+      "error": null,
+      "ms": 0.0419839993,
+      "speedup_vs_baseline": 1.0525380628350582,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_19/attempt-1/source",
+      "source_hash": "ac3e88aa232219467fc9b9470a729f8c3e960966a2952b0ba0a0a28b81ad52e7",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_19/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0419839993,
+          "speedup_vs_baseline": 1.0243902538365373
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0238095309510524
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.0460800007,
+          "speedup_vs_baseline": 1.1118055158796905
+        }
+      }
+    },
+    {
+      "round": 20,
+      "name": "round_20_double-m-16-prefetch-depth-at-unchanged-carveout-4-stages+depth-a-b-at-fixed-l1-shared-partition",
+      "strategies": [
+        "Double m<=16 prefetch depth at unchanged carveout (4 stages)",
+        "Depth A/B at fixed L1/shared partition"
+      ],
+      "base_round": 19,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 19 verbatim + ONE change: STAGES_SMALL 3 -> 4, SMEM_SMALL = smem_bytes<1,8,8,4>() = 50,176 B. Static/dynamic, bytes, launch dyn smem, carveout (256 threads, thread_k = thread_n = 128): (1,8,8,-1) 50,176 B DYNAMIC (3136 int4 > 49152 -> static path off), attr 50,176, launch 50,176, carveout 67; (1,8,8,8) same; (2,8,8,8) 66,560 dyn/same/default; (3,8,8,8) 82,944 dyn/same/default; (4,8,8,8) 99,328 dyn/same/carveout 100. All <= 101,376 B, 1 block/SM. m<=16 B in flight 8 KB -> 16 KB, matching the m>16 pipeline. Deviation: the unreachable (1,16,4,*) entries now pass literal 0 dynamic smem (they keep their 43,008 B static array) since SMEM_SMALL moved to 50,176. Diff vs r19 = STAGES_SMALL, SMEM_SMALL, those two entries, comments. Slot model checked for stages 2/3/4/6/8.",
+      "error": null,
+      "ms": 0.0421760008,
+      "speedup_vs_baseline": 1.053756034311188,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_20/attempt-1/source",
+      "source_hash": "480c32bfc4aa045f9e0eccf7bbea6d576915c4c5930dc8a02f7a68bfc3342880",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T085917Z_final_w4a16_gemm_marlin_baseline_3shapes_two_agent_rlm_20rounds/internal/rounds/round_20/attempt-1/build/kernel",
+      "cases": {
+        "m1_n11008_k4096": {
+          "ms": 0.0421760008,
+          "speedup_vs_baseline": 1.0197268324217217
+        },
+        "m16_n11008_k4096": {
+          "ms": 0.0430079997,
+          "speedup_vs_baseline": 1.0319940734188575
+        },
+        "m64_n11008_k4096": {
+          "ms": 0.04604800045,
+          "speedup_vs_baseline": 1.1118832131613219
+        }
+      }
+    }
+  ],
+  "best": 16,
+  "round": 20,
+  "usage": {
+    "llm_calls": 351,
+    "gpu_invocations": 1015,
+    "cost_usd": 2.348620274,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 10847.863410403006,
+    "input_tokens": 19337587,
+    "output_tokens": 1542642,
+    "reasoning_tokens": 1193321,
+    "reasoning_tokens_reported_responses": 351,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "device": {
+    "sm_clock_khz": 2505000.0,
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "memory_bus_width_bits": 384.0,
+    "l2_cache_bytes": 100663296.0,
+    "blocks_per_sm_max": 24.0,
+    "registers_per_sm": 65536.0,
+    "registers_per_thread_max": 255.0,
+    "shared_memory_per_block_bytes": 49152.0,
+    "shared_memory_per_block_optin_bytes": 101376.0,
+    "shared_memory_per_sm_bytes": 102400.0,
+    "threads_per_block_max": 1024.0,
+    "threads_per_sm_max": 1536.0,
+    "memory_clock_khz": 10001000.0,
+    "sm_count": 142.0,
+    "warp_size": 32.0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 20 optimization rounds"
+}

@@ -160,6 +160,10 @@ def _accept(store, state, harness, number, strategies, base, attempts, code, sum
              "attempts": attempts, "summary": summary, "error": None, "ms": performance["ms"],
              "speedup_vs_baseline": performance["speedup_vs_baseline"], "source_dir": result["source_dir"],
              "source_hash": result["source_hash"], "binary": result["binary"]}
+    cases = performance.get("cases") or {}
+    if len(cases) > 1:  # Several timed shapes: the agents are shown each one, not only the combined speedup.
+        entry["cases"] = {name: {"ms": case["ms"], "speedup_vs_baseline": case["speedup_vs_baseline"]}
+                          for name, case in cases.items()}
     _publish(store, state, entry, code, result["correctness"], performance, extra)
     return entry
 
@@ -333,6 +337,245 @@ def _round(store, state, model, guidance, harness, budget, environment):
         _accept(store, state, harness, number, strategies, base, attempt, answer["kernel"], answer["summary"], result)
 
 
+def persistent_finder(config: dict) -> bool:
+    return rlm_enabled(config) and bool(config["rlm"].get("persistent_finder"))
+
+
+def _round_persistent(store, state, model, guidance, harness, budget, environment, holder: dict):
+    """A two_agent round with `rlm.persistent_finder`: the run's one Finder plans it, a new Fixer carries it out.
+
+    Finder returns {"base_round", "strategies", "instructions"} and, from the second round on, is told how the
+    round it planned went. `holder` keeps the Finder between rounds; optimize() closes it.
+    """
+    from . import rlm
+    config, spec = state["config"], state["spec"]
+    number = state["round"] + 1
+    store.discard_round(number)
+    work = store.work_dir(number)
+    work.mkdir(parents=True)
+    prompt_root = store.root / "internal/prompts"
+    device = state.get("device")
+    tools = RoundTools(store, state, budget)
+    correct_rounds = sorted(entry["round"] for entry in state["rounds"] if entry.get("correct"))
+
+    # 1. Finder: the same agent every round.
+    budget.model_context = {"round": number, "agent": "finder"}
+    finder, restored = holder.get("finder"), None
+    if finder is None:
+        directory = store.root / "internal/finder"
+        session = 1 + len(list(directory.glob("session_*.json")))
+        session_trace = directory / f"session_{session:02d}.json"
+
+        def save(trace):
+            # The whole conversation, and this round's part of it where the viewer looks for Finder's trace.
+            write_json(session_trace, trace)
+            steps = trace["steps"][holder["start"]:]
+            if holder["start"]:
+                steps = [{"task": None, "repair": False,
+                          "message": "(Finder continues its conversation from the earlier rounds.)"}] + steps
+            write_json(holder["round_trace"], {**trace, "steps": steps, "session": session_trace.name})
+
+        holder.update(start=0, round_trace=work / "finder_trace.json")
+        finder = holder["finder"] = rlm.persistent_finder(
+            store, state, model, guidance, harness, tools, directory / f"session_{session:02d}",
+            _prompt("finder", "system_rlm_persistent.md", prompt_root), session, save)
+        previous = directory / f"session_{session - 1:02d}"
+        if previous.with_suffix(".json").is_file() and (previous / "finder_workspace").is_dir():
+            # A resumed run: the earlier Finder's conversation, files and Python variables.
+            restored = finder.continue_from(previous, json.loads(previous.with_suffix(".json").read_text()))
+            store.event("finder_continued", session=session, turns=restored["turns"],
+                        variables=len(restored["variables"]), error=restored["error"])
+    holder.update(start=len((finder.trace or {}).get("steps", [])), round_trace=work / "finder_trace.json")
+    if finder.history:
+        last = state["rounds"][-1]
+        errors = []
+        for path in sorted(store.work_dir(last["round"]).glob("attempt-*/check.json")):
+            check = json.loads(path.read_text())
+            if not check.get("correct"):
+                errors.append(check["correctness"].get("error") or "")
+        task = messages.finder_outcome_message(state, errors)
+        if restored is not None:
+            task = ("The run continues in the same conversation. " +
+                    ("Your Python variables and files are restored." if not restored["error"] else
+                     "Your files are restored, but your Python variables could not be; define what you need again.")
+                    + "\n\n" + task)
+    else:
+        task = (_prompt("finder", "input_rlm_persistent.md", prompt_root).rstrip() + "\n\n" +
+                messages.finder_message(state, environment, device))
+
+    def finder_check(answer, *_):
+        if not isinstance(answer, dict) or set(answer) != {"base_round", "strategies", "instructions"}:
+            raise ValueError('Return a JSON object with exactly the keys "base_round", "strategies" and "instructions"')
+        if type(answer["base_round"]) is not int or answer["base_round"] not in correct_rounds:
+            raise ValueError(f"base_round must be the number of a correct round: {correct_rounds}")
+        names = answer["strategies"]  # Catalog headings or the Finder's own new strategies.
+        if not isinstance(names, list) or not 1 <= len(names) <= 6 or any(
+                not isinstance(name, str) or not name.strip() or len(name) > 60 for name in names):
+            raise ValueError("strategies must be 1 to 6 nonempty names of at most 60 characters")
+        if len({name.strip().lower() for name in names}) != len(names):
+            raise ValueError("Duplicate strategy names are not allowed")
+        if not isinstance(answer["instructions"], str) or not answer["instructions"].strip():
+            raise ValueError('"instructions" must be a nonempty string')
+        if len(answer["instructions"]) > rlm.MAX_INSTRUCTION_CHARS:
+            raise ValueError(f'"instructions" is longer than {rlm.MAX_INSTRUCTION_CHARS} characters')
+        return True
+
+    finder.new_task()
+    found = finder.ask(task, finder_check)
+    if found["state"] != "success":
+        error = "Finder did not return a valid selection within its step limit"
+        return _reject(store, state, number, [], None, error, error)
+    base, strategies = found["output"]["base_round"], found["output"]["strategies"]
+    instructions = found["output"]["instructions"]
+    (work / "finder_instructions.md").write_text(instructions, encoding="utf-8")
+    base_entry = next(entry for entry in state["rounds"] if entry["round"] == base)
+    previous_code = {"code": (Path(base_entry["source_dir"]) / spec["editable_paths"][0]).read_text()}
+
+    # 2. Fixer: new this round; repaired until its kernel passes or repairs run out.
+    def fixer_check(answer, *_):
+        if not isinstance(answer, dict) or set(answer) != {"kernel", "summary"}:
+            raise ValueError('Return a JSON object with exactly the keys "kernel" and "summary"')
+        for key in ("kernel", "summary"):
+            if not isinstance(answer[key], str) or not answer[key].strip():
+                raise ValueError(f'"{key}" must be a nonempty string')
+        if len(answer["kernel"]) > MAX_KERNEL_CHARS:
+            raise ValueError(f'"kernel" is longer than {MAX_KERNEL_CHARS} characters')
+        if answer["kernel"].strip() == previous_code["code"].strip():
+            raise ValueError("The kernel is identical to the code you were asked to change; change it")
+        return True
+
+    budget.model_context = {"round": number, "agent": "fixer"}
+    fixer = rlm.instructed_fixer(store, state, model, guidance, harness, tools, work,
+                                 _prompt("fixer", "system_rlm_instructed.md", prompt_root), number, base)
+    try:
+        def ask_fixer(message, repair=False):
+            name = "repair_input_rlm.md" if repair else "input_rlm_instructed.md"
+            return fixer.ask(_prompt("fixer", name, prompt_root).rstrip() + "\n\n" + message, fixer_check, repair=repair)
+
+        trace = ask_fixer(messages.fixer_message(state, environment, device, base, strategies, instructions))
+        max_repairs = config["limits"]["max_repairs"]
+        answer, result, attempt = None, None, 0
+        while trace["state"] == "success":
+            answer, attempt = trace["output"], attempt + 1
+            result = _check(store, harness, state, number, attempt, answer["kernel"])
+            previous_code["code"] = answer["kernel"]
+            if result["correct"] or attempt > max_repairs:
+                break
+            trace = ask_fixer(messages.repair_message(result["correctness"]["error"], attempt, max_repairs - attempt),
+                              repair=True)
+    finally:
+        fixer.close()
+    if answer is None:
+        error = "Fixer did not return a valid answer within its step limit"
+        return _reject(store, state, number, strategies, base, error, error)
+    if not result["correct"]:
+        error = result["correctness"]["error"]
+        if trace["state"] != "success":
+            error += "\n(Fixer did not return a repair within its step limit.)"
+        return _reject(store, state, number, strategies, base, answer["summary"], error, answer["kernel"], attempt,
+                       result["correctness"])
+    _accept(store, state, harness, number, strategies, base, attempt, answer["kernel"], answer["summary"], result)
+
+
+def report_strategies(store, state, model, guidance, budget) -> Path:
+    """After the rounds: the agent that planned the run lists the strategies its fastest kernel uses.
+
+    The agent's conversation, files and Python variables are continued in one more session, so it answers from what
+    it did. The controller adds the measured results. Writes learned_strategies.json and .md in the run folder.
+    """
+    from . import rlm
+    config = state["config"]
+    role = "single_agent" if config.get("method", "two_agent") == "single_agent" else "finder"
+    directory = store.root / "internal" / role
+    sessions = sorted(directory.glob("session_*.json"))
+    if not sessions:
+        raise ValueError(f"This run has no saved {role} conversation to continue")
+    prompt_root = store.root / "internal/prompts"
+    system = "system_rlm.md" if role == "single_agent" else "system_rlm_persistent.md"
+    tools = RoundTools(store, state, budget)
+    number = len(sessions) + 1
+    session_trace = directory / f"session_{number:02d}.json"
+    rounds = {entry["round"]: entry for entry in state["rounds"]}
+    best = state["rounds"][state["best"]]
+    catalog = list(guidance.catalog)
+
+    def check(answer, *_):
+        seen = set()
+        for item in answer["strategies"]:
+            name = item["name"].strip().lower()
+            if name in seen:
+                raise ValueError(f'The strategy "{item["name"]}" is listed twice')
+            seen.add(name)
+            entry = rounds.get(item["introduced_in_round"])
+            if entry is None or not entry.get("correct") or entry["round"] == 0:
+                raise ValueError(f'introduced_in_round {item["introduced_in_round"]} is not a correct optimization round')
+            if entry["round"] > best["round"]:
+                raise ValueError(f'introduced_in_round {entry["round"]} is after the fastest round {best["round"]}; '
+                                 "list only what the fastest kernel uses")
+        return True
+
+    budget.model_context = {"round": state["round"], "agent": role}
+    agent = rlm.RLMAgent(
+        role, directory / f"session_{number:02d}", model, config, budget,
+        [("read_kernel", tools.kernel_code, "Return the kernel file of a finished round (failed rounds too)."),
+         ("read_summary", tools.read_summary, "Return a round's summary and its correctness and performance results.")],
+        rlm.strategies_schema(catalog), guidance.system_prompt(_prompt(role, system, prompt_root)), number,
+        on_trace=lambda trace: write_json(session_trace, trace), run_id=f"{role}-strategies-{number:02d}")
+    try:
+        restored = agent.continue_from(sessions[-1].with_suffix(""), json.loads(sessions[-1].read_text()))
+        store.event("strategies_report_started", role=role, session=number, turns=restored["turns"],
+                    variables=len(restored["variables"]), error=restored["error"])
+        task = rlm.STRATEGIES_TASK.format(best=best["round"], speedup=f"{best['speedup_vs_baseline']:.3f}x",
+                                          limit=rlm.MAX_REPORTED_STRATEGIES)
+        trace = agent.ask(task, check)
+    finally:
+        agent.close()
+    if trace["state"] != "success":
+        raise RuntimeError(f"The {role} did not return a valid strategy list ({trace.get('error') or trace['state']})")
+
+    def measured(entry):
+        return {"round": entry["round"], "ms": entry.get("ms"), "speedup_vs_baseline": entry.get("speedup_vs_baseline")}
+
+    strategies = [{**item, "in_catalog": item["catalog_entry"] != "new",
+                   "introduced_round_result": measured(rounds[item["introduced_in_round"]])}
+                  for item in trace["output"]["strategies"]]
+    report_data = {"benchmark": state["spec"]["id"], "fastest_round": measured(best), "written_by": role,
+                   "catalog": catalog, "strategies": strategies}
+    path = store.root / "learned_strategies.json"
+    write_json(path, report_data)
+    lines = [f"# Strategies in the fastest kernel of {state['spec']['id']}", "",
+             f"Fastest kernel: round {best['round']}, {best['ms']:.4g} ms, {best['speedup_vs_baseline']:.2f}x over round 0. "
+             f"Written by the {role.replace('_', ' ')} after the last round.", ""]
+    for index, item in enumerate(strategies, 1):
+        origin = f"catalog: {item['catalog_entry']}" if item["in_catalog"] else "new, not in the catalog"
+        first = item["introduced_round_result"]
+        lines += [f"## {index}. {item['name']} ({origin})", "",
+                  f"- **Profiling signature:** {item['profiling_signature']}",
+                  f"- **Fix:** {item['fix']}",
+                  f"- **Why it helps:** {item['why_it_helps']}",
+                  f"- **First used in round {first['round']}:** {first['ms']:.4g} ms, {first['speedup_vs_baseline']:.2f}x over round 0", ""]
+    (store.root / "learned_strategies.md").write_text("\n".join(lines), encoding="utf-8")
+    store.event("strategies_report", strategies=len(strategies), new=sum(not item["in_catalog"] for item in strategies))
+    return path
+
+
+def strategies(output: Path) -> Path:
+    """`memopt strategies --run`: write the strategy list of a run whose rounds are finished."""
+    store = ArtifactStore(output)
+    state = store.load_state()
+    _require_runner(state)
+    if not rlm_enabled(state["config"]) or state["round"] < 1:
+        raise ValueError("The strategy list needs a finished RLM run (single_agent, or two_agent with persistent_finder)")
+    budget, _ = _attach(store, state)
+    try:
+        guidance = load_guidance(store.root, state["strategy_guidance"])
+        model = budget.guard_model(create_model(state["config"]))
+        return report_strategies(store, state, model, guidance, budget)
+    finally:
+        state["usage"] = budget.snapshot()
+        store.save_state(state)
+
+
 def _failed_stage(correctness: dict) -> str | None:
     return next((stage for stage in ("build", "cases", "heldout", "sanitizer") if correctness.get(stage) == "failed"), None)
 
@@ -388,7 +631,13 @@ class _SingleAgentSession:
         self.budget.check()
         if self.done():
             raise ValueError("All rounds are finished; no more submissions are accepted")
-        strategies = self.guidance.selection(strategies) if show_catalog(self.config) else free_labels(strategies)
+        if rlm_enabled(self.config):  # Catalog headings or the agent's own new strategies.
+            if not 1 <= len(strategies) <= 6 or any(not name.strip() or len(name) > 60 for name in strategies):
+                raise ValueError("strategies must be 1 to 6 nonempty names of at most 60 characters")
+            if len({name.strip().lower() for name in strategies}) != len(strategies):
+                raise ValueError("Duplicate strategy names are not allowed")
+        else:
+            strategies = self.guidance.selection(strategies) if show_catalog(self.config) else free_labels(strategies)
         if not kernel.strip() or not summary.strip():
             raise ValueError('"kernel" and "summary" must be nonempty strings')
         if len(kernel) > MAX_KERNEL_CHARS:
@@ -562,6 +811,7 @@ def optimize(spec: dict | None, config: dict | None, output: Path, resume=False,
         return store.root
     config = state["config"]
     budget, harness = _attach(store, state)
+    finder_holder: dict = {}  # The run's one Finder with rlm.persistent_finder.
     try:
         guidance = load_guidance(store.root, state["strategy_guidance"])
         for entry in state["rounds"]:
@@ -574,7 +824,22 @@ def optimize(spec: dict | None, config: dict | None, output: Path, resume=False,
         if config.get("method", "two_agent") == "single_agent":
             _single_agent(store, state, model, guidance, harness, budget, environment)
         while state["round"] < config["limits"]["max_rounds"]:
-            _round(store, state, model, guidance, harness, budget, environment)
+            if config.get("method") == "cudaforge":
+                from .cudaforge import round_cudaforge
+                round_cudaforge(store, state, model, harness, budget, environment, _check, _accept, _reject)
+            elif persistent_finder(config):
+                _round_persistent(store, state, model, guidance, harness, budget, environment, finder_holder)
+            else:
+                _round(store, state, model, guidance, harness, budget, environment)
+        if rlm_enabled(config) and config["rlm"].get("report_strategies"):
+            if finder_holder.get("finder") is not None:
+                finder_holder.pop("finder").close()  # Its conversation continues in the reporting session.
+            try:
+                report_strategies(store, state, model, guidance, budget)
+            except BudgetExceeded:
+                raise
+            except Exception as exc:  # The rounds are done; a missing report does not fail the run.
+                store.event("strategies_report_failed", error=str(exc))
         state.update(status="complete", reason=f"Completed all {config['limits']['max_rounds']} optimization rounds")
     except BudgetExceeded as exc:
         state.update(status="stopped", reason=str(exc))
@@ -590,6 +855,8 @@ def optimize(spec: dict | None, config: dict | None, output: Path, resume=False,
         else:
             state.update(status="failed", reason=str(exc))
     finally:
+        if finder_holder.get("finder") is not None:
+            finder_holder["finder"].close()
         state["usage"] = budget.snapshot()
         store.save_state(state)
         report(store.root)

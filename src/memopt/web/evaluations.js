@@ -21,6 +21,21 @@ function speedupRange(perf) {
   return cases.length?[Math.exp(low/cases.length),Math.exp(high/cases.length)]:null;
 }
 
+// Speedup of a round over the expert reference kernel: reference time / round time, a geometric mean over
+// the timed cases. The two ends use the round's slowest and fastest timed run. Null without a reference.
+function referenceSpeedup(perf, reference) {
+  const cases=perf.cases||(perf.case?{[perf.case]:perf}:{}),names=Object.keys(cases);
+  let mid=0,low=0,high=0,ranged=true;
+  for(const name of names){
+    const expert=reference.cases[name],item=cases[name];
+    if(!(expert&&expert.ms>0&&item.ms>0))return null;
+    mid+=Math.log(expert.ms/item.ms);
+    if(item.min_ms>0&&item.max_ms>0){low+=Math.log(expert.ms/item.max_ms);high+=Math.log(expert.ms/item.min_ms);}else ranged=false;
+  }
+  if(!names.length)return null;
+  return {total:Math.exp(mid/names.length),range:ranged?[Math.exp(low/names.length),Math.exp(high/names.length)]:null};
+}
+
 function kernelEvaluations(run=state.run) {
   return [...run.rounds].sort((a,b)=>a.number-b.number).map(round=>{
     const results=round.results||{},perf=results.performance||{};
@@ -28,6 +43,7 @@ function kernelEvaluations(run=state.run) {
     return {id:`round-${round.number}`,short:`R${round.number}`,title:`Round ${round.number} · ${round.name.replace(/^round_\d+_/,'')}`,
       root:round.path+'/',total:typeof perf.speedup_vs_baseline==='number'?perf.speedup_vs_baseline:null,ms:perf.ms,
       range:typeof perf.speedup_vs_baseline==='number'?speedupRange(perf):null,
+      expert:run.reference&&results.correct?referenceSpeedup(perf,run.reference):null,
       status:{baseline:'Original kernel',accepted:'Best so far',rejected:'Correct',failed:'Failed checks',running:'In progress'}[kind],kind,round,results};
   });
 }
@@ -37,8 +53,10 @@ function editableFiles(item, run=state.run) {
   return wanted.filter(p=>run.files.some(f=>f.path===p));
 }
 
-function evaluationChart(items, context) {
+function evaluationChart(items, context, expert=null) {
   const comparing=context==='compare';
+  if(expert)items=items.map(item=>({...item,total:item.expert?item.expert.total:null,range:item.expert?item.expert.range:null}));
+  const against=expert?esc(expert):'baseline';
   const width=Math.max(900,items.length*60+100),height=360,left=66,right=24,top=34,bottom=58;
   const plotWidth=width-left-right,plotHeight=height-top-bottom,band=plotWidth/items.length;
   const maximum=Math.max(1,...items.map(item=>Math.max(item.total||0,item.range?item.range[1]:0)))*1.15;
@@ -48,24 +66,24 @@ function evaluationChart(items, context) {
   const y=value=>top+plotHeight*(1-value/ceiling);
   const ticks=Array.from({length:Math.round(ceiling/step)+1},(_,index)=>index*step);
   const tick=value=>Number(value.toFixed(2)).toString();
-  return `<div class="speedup-chart-scroll"><svg class="speedup-chart" viewBox="0 0 ${width} ${height}" role="group" aria-label="Speedup over baseline for every kernel">
+  return `<div class="speedup-chart-scroll"><svg class="speedup-chart" viewBox="0 0 ${width} ${height}" role="group" aria-label="Speedup over ${against} for every kernel">
     ${ticks.map(value=>`<line class="chart-grid" x1="${left}" y1="${y(value)}" x2="${width-right}" y2="${y(value)}"/><text class="chart-tick" x="${left-10}" y="${y(value)+4}" text-anchor="end">${tick(value)}×</text>`).join('')}
     <line class="chart-baseline" x1="${left}" y1="${y(1)}" x2="${width-right}" y2="${y(1)}"/>
     <line class="chart-axis" x1="${left}" y1="${top}" x2="${left}" y2="${top+plotHeight}"/>
     <line class="chart-axis" x1="${left}" y1="${top+plotHeight}" x2="${width-right}" y2="${top+plotHeight}"/>
-    <text class="chart-axis-label" transform="translate(17 ${top+plotHeight/2}) rotate(-90)" text-anchor="middle">Speedup over baseline</text>
+    <text class="chart-axis-label" transform="translate(17 ${top+plotHeight/2}) rotate(-90)" text-anchor="middle">Speedup over ${against}</text>
     <text class="chart-axis-label" x="${left+plotWidth/2}" y="${height-9}" text-anchor="middle">Round</text>
     ${items.map((item,index)=>{
       const value=item.total,x=left+band*(index+.5),barWidth=Math.min(44,band*.62);
       const slot=comparing?evalState.comparison.indexOf(item.id):-1;
       const selected=comparing?slot>=0:item.id===evalState.selected;
       const range=value==null?null:item.range,cap=Math.min(7,barWidth/4);
-      const description=`${item.title}: ${value==null?'no speedup measurement':speed(value)+' over baseline'+(range?` (slowest to fastest timed run: ${speed(range[0])} to ${speed(range[1])})`:'')}, ${item.status}`;
+      const description=`${item.title}: ${value==null?'no speedup measurement':speed(value)+' over '+(expert||'baseline')+(range?` (slowest to fastest timed run: ${speed(range[0])} to ${speed(range[1])})`:'')}, ${item.status}`;
       return `<g class="evaluation-bar ${item.kind} ${selected?'selected':''}" data-eval-bar="${esc(item.id)}" data-chart-context="${context}" ${comparing?`data-comparison-slot="${slot<0?'':'AB'[slot]}"`:''} role="button" tabindex="0" aria-label="${esc(description)}" aria-pressed="${selected}">
         <title>${esc(description)}${item.ms==null?'':` · ${msText(item.ms)}`}</title>
         <rect class="chart-hit" x="${left+band*index+2}" y="${top-22}" width="${band-4}" height="${plotHeight+47}" rx="6"/>
         ${comparing?`<text class="chart-slot" x="${x}" y="${top-8}" text-anchor="middle">${slot<0?'':'AB'[slot]}</text>`:''}
-        ${value==null?`<path class="chart-no-measurement ${item.kind}" d="M ${x-7} ${y(0)-15} l 14 14 M ${x+7} ${y(0)-15} l -14 14"/><text class="chart-bar-label" x="${x}" y="${y(0)-23}" text-anchor="middle">${item.kind==='failed'?'Failed':'Running'}</text>`
+        ${value==null?`<path class="chart-no-measurement ${item.kind}" d="M ${x-7} ${y(0)-15} l 14 14 M ${x+7} ${y(0)-15} l -14 14"/><text class="chart-bar-label" x="${x}" y="${y(0)-23}" text-anchor="middle">${item.kind==='failed'?'Failed':item.kind==='running'?'Running':'—'}</text>`
           :`<rect class="chart-bar" x="${x-barWidth/2}" y="${y(value)}" width="${barWidth}" height="${plotHeight*value/ceiling}" rx="4"/>${range?`<path class="chart-range" d="M ${x} ${y(range[0])} V ${y(range[1])} M ${x-cap} ${y(range[0])} h ${2*cap} M ${x-cap} ${y(range[1])} h ${2*cap}"/>`:''}<text class="chart-bar-label" x="${x}" y="${y(range?Math.max(value,range[1]):value)-10}" text-anchor="middle">${speed(value)}</text>`}
         <text class="chart-iteration" x="${x}" y="${y(0)+23}" text-anchor="middle">${esc(item.short)}</text>
       </g>`;
@@ -168,6 +186,14 @@ function selectKernelComparison(id) {
   updateKernelComparison();
 }
 
+// A second chart, only for benchmarks with an expert reference kernel: the same bars, measured against it.
+function expertChart(items) {
+  const reference=state.run.reference;
+  if(!reference||!items.some(item=>item.expert))return '';
+  const name=reference.name||'expert kernel';
+  return `<h3 class="chart-title">Speedup over ${esc(name)}</h3>${evaluationChart(items,'evaluations',name)}<p class="hint">Bars show ${esc(name)}\u2019s time divided by the round\u2019s median time, so above the dashed 1× line the round is faster than ${esc(name)}. The line on each bar uses the round\u2019s slowest and fastest timed run. ${esc(reference.note||'')}</p>`;
+}
+
 function renderKernelEvaluations() {
   const node=$('evaluations');if(!node)return;
   if(evalState.runId!==state.id){evalState.runId=state.id;evalState.selected=null;evalState.comparison=[];}
@@ -179,7 +205,7 @@ function renderKernelEvaluations() {
   let body;
   if(items.length<2&&evalState.tab==='compare')body='<div class="empty">Compare becomes available once a round finishes.</div>';
   else if(evalState.tab==='evaluations')
-    body=`${legend}${evaluationChart(items,'evaluations')}<p class="hint">Select a bar to see that round’s kernel code, summary and results below. Bars show the speedup over round 0, from median times; the line on each bar spans the speedup with the kernel\u2019s slowest and fastest timed run. Use Tab, then Enter, to select with the keyboard.</p><section id="eval-selection" aria-live="polite">${'<div class="empty">Select a bar above to see its kernel code, checks and timings.</div>'}</section>`;
+    body=`${legend}${evaluationChart(items,'evaluations')}${expertChart(items)}<p class="hint">Select a bar to see that round’s kernel code, summary and results below. Bars show the speedup over round 0, from median times; the line on each bar spans the speedup with the kernel\u2019s slowest and fastest timed run. Use Tab, then Enter, to select with the keyboard.</p><section id="eval-selection" aria-live="polite">${'<div class="empty">Select a bar above to see its kernel code, checks and timings.</div>'}</section>`;
   else
     body=`${legend}${evaluationChart(items,'compare')}<p class="hint">Select two bars: first A, then B. A third bar replaces B. Click a selected bar to deselect it.</p><div class="comparison-toolbar"><div id="comparison-selections" class="comparison-selections"></div><div class="comparison-actions"><button type="button" id="compare-swap">Swap A / B</button><button type="button" id="compare-clear">Clear selection</button></div></div><section id="eval-comparison" aria-live="polite"></section>`;
   node.innerHTML=`<div class="toolbar eval-toolbar"><h2>Kernel evaluations</h2>${tabs}</div><div class="eval-panel">${body}</div>`;

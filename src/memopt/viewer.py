@@ -115,6 +115,11 @@ class RunLibrary:
                 "speedup": speedup, "best": best.get("name"), "usage": usage,
                 "modified": (root / "internal/checkpoint.json").stat().st_mtime if (root / "internal/checkpoint.json").exists() else root.stat().st_mtime}
 
+    def reference(self, benchmark):
+        """Times of an expert kernel for this benchmark, from an optional expert_reference.json beside the runs."""
+        reference = (_json(self.root / "expert_reference.json") or {}).get(benchmark)
+        return reference if isinstance(reference, dict) and isinstance(reference.get("cases"), dict) else None
+
     def index(self):
         runs = []
         if self.root.is_dir():
@@ -147,6 +152,7 @@ class RunLibrary:
         return {"summary": summary, "config": state.get("config", {}), "spec": state.get("spec", {}),
                 "hardware": _json(root / "internal/environment.json") or _json(root / "environment.json"),
                 "baseline_ready": state.get("baseline_ready", False), "best": state.get("best"),
+                "reference": self.reference(state.get("spec", {}).get("id")),
                 "rounds": _rounds(root) if summary["layout"] == "rounds" else [],
                 "files": self.inventory(name), "probe": _json(root / "probe.json")}
 

@@ -1,0 +1,10 @@
+`answer.json` is written.
+
+**Result:** the kernel went from 5.369 ms to **85.0 μs (63.7x)**, fastest in round 9.
+
+What worked:
+- **Repacking** the 4-bit weights in the untimed `prepare_w4a16_weights` into 64-column k-major tiles, making the 22 MiB weight stream fully coalesced (the baseline read it strided).
+- **Tensor cores**: a from-scratch `mma.sync.m16n8k16.f32.f16.f16.f32` GEMM. I fed the tensor core the *integer* weights `nibble-8` (exact in FP16) and folded the per-128 FP16 scale into the FP32 accumulator once per k group, which is both fast and accurate to within one FP16 rounding — the earlier attempt that rounded dequantized weights to FP16 failed the tolerance by one ulp.
+- 64×64 block tile, 4 warps of 32×32 (32 accumulators), BK=32 stages with 40-half padded shared rows (conflict-free 32-bit fragment loads), software-pipelined global prefetch, split-K=4 with fp32 atomics plus a vectorized FP16 cast.
+
+What did not help: `ldmatrix`, 8 warps of 32×16, 128-column tiles, `cp.async` staging, deeper weight prefetch, BK=64, SPLITK 2/8, launch-bounds sweeps, reading A fragments from global, and a fused in-kernel epilogue. Profiling showed the kernel is latency-bound with the shared-memory data pipe near its wavefront limit, and roughly 23 μs of the measured time is fixed harness/launch overhead.

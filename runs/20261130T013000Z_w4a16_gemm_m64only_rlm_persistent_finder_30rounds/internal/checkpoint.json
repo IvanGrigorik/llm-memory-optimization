@@ -1,0 +1,416 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "running",
+  "spec": {
+    "id": "memory_w4a16_gemm_m64",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/w4a16_gemm",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "m64_n11008_k4096_seed7",
+        "size": 11064,
+        "seed": 7
+      },
+      {
+        "id": "m64_n11008_k4096_seed41",
+        "size": 11064,
+        "seed": 41
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "m64_n11008_k4096",
+        "size": 11064,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "w4a16_gemm_kernel",
+    "atol": 33.0,
+    "rtol": 0.0,
+    "description": "GEMM with 4-bit weights: y[m][11008] = x[m][4096] (FP16) times int4 weights with one FP16 scale per 128 weights (22 MiB packed weights), FP16 output, timed at m = 64.",
+    "provenance": "Project-owned benchmark (benchmarks/memory); driver and baseline written for the memopt memory suite.",
+    "contract": {
+      "interface": "Two functions. prepare_w4a16_weights(const unsigned int* qweight, const __half* scales, unsigned int* packed_w, __half* packed_s, int n, int k, cudaStream_t stream) runs once per process before any launch and is not timed. launch_w4a16_gemm(const __half* x, const unsigned int* packed_w, const __half* packed_s, __half* y, int m, int n, int k, cudaStream_t stream) is timed and receives only the prepared buffers.",
+      "semantics": "y[r][c] = sum over kk < k of x[r][kk] * W[c][kk], with W[c][kk] = (((qweight[c * (k/8) + kk/8] >> (4 * (kk % 8))) & 15) - 8) * scales[c * (k/128) + kk/128]. x is [m][k] row-major, qweight is [n][k/8] uint32 (8 nibbles per word, low nibble first), scales is [n][k/128], y is [m][n] row-major. packed_w has the same size as qweight (n * k / 8 uint32) and packed_s the same size as scales (n * k / 128 halves); prepare_w4a16_weights may store the weights and scales in them in any layout and order. The baseline simply copies them.",
+      "dtype": "x, scales and y are FP16; qweight packs unsigned 4-bit values. x may hold any finite FP16 values of any magnitude. An output passes if it equals the exact sum rounded once to FP16, or if its error is at most sum_k |x * w| / 1024.",
+      "supported_sizes": "Only this one shape: m = 64, n = 11008, k = 4096 (group size 128). The kernel may be fully specialized for it; m, n and k are still passed at run time. Correctness is checked on random inputs of this shape.",
+      "observable_outputs": "Every output is checked against a CPU sum, y is NaN-filled first, and inputs must be unchanged. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch, two warmups then timed launches, median. Before every launch the driver overwrites a buffer twice the L2 size, outside the timed interval, so each launch starts with a cold L2. prepare_w4a16_weights, allocation and input generation are excluded.",
+      "cache_policy": "The 22 MiB of packed weights would fit in the 96 MiB L2, but the L2 is cleared before every launch, so weights always come from DRAM.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls prepare_w4a16_weights once and launch_w4a16_gemm on a non-default stream, and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define prepare_w4a16_weights, launch_w4a16_gemm and w4a16_gemm_kernel and include its own headers.",
+      "restrictions": "Only kernel.cuh may change. Preserve both interfaces and the literal w4a16_gemm_kernel name of the main kernel. prepare_w4a16_weights may use host code, device kernels and temporary memory, but its result must depend only on qweight, scales, n and k, and it must leave qweight and scales unchanged. launch_w4a16_gemm may launch several kernels and keep a small scratch buffer allocated once, but nothing computed from x may carry over between calls, and all work stays on the supplied stream. Do not call cuBLAS, CUTLASS, CUB, Thrust or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, and do not special-case particular input values or distributions."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_w4a16_gemm_m64.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "api_key_env": "DEEPINFRA_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 196608,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 3,
+        "initial_delay_seconds": 1,
+        "delay_step_seconds": 2,
+        "max_delay_seconds": 30
+      },
+      "input_cost_per_million": 0.098,
+      "output_cost_per_million": 0.294
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "profiler_guided",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": true
+    },
+    "method": "two_agent",
+    "agent_steps": {
+      "finder": 60,
+      "fixer": 60,
+      "single_agent": 150
+    },
+    "rlm": {
+      "enabled": true,
+      "persistent_finder": true,
+      "report_strategies": true,
+      "kernel_python": ".rlm-kernel/bin/python",
+      "context_window": 524288
+    },
+    "limits": {
+      "max_rounds": 30,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 2,
+      "batches": 1,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "947f5aaa57ca524097e433c0b3b252c817ffb9f8815a59e4cbfe4a455dfb3cd6"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_00/source",
+    "source_hash": "539c399b192d2afaaa9da7abc7ad90277d5b6cf4570ad0dcd3b3d84a018e50a3"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 5.470720050000001,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_00/source",
+      "source_hash": "539c399b192d2afaaa9da7abc7ad90277d5b6cf4570ad0dcd3b3d84a018e50a3",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_missing-reuse+uncoalesced-access+exposed-load-latency-synchronous-loads+unvectorized-loads+bank-conflicts",
+      "strategies": [
+        "Missing reuse",
+        "Uncoalesced access",
+        "Exposed load latency (synchronous loads)",
+        "Unvectorized loads",
+        "Bank conflicts"
+      ],
+      "base_round": 0,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Replaced the baseline with a tiled W4A16 kernel that streams the 22.5 MB of packed weights once and reuses every dequantized weight across all 64 rows. Fast path (m<=64, n%32==0, k%128==0, k<=4096): block = 64 rows x 32 cols, 64 threads (2 warps, 3 blocks/SM), thread tile 8 rows x 4 cols = 32 fp32 accumulators, k stage KC=64, shared sx[64][68] fp32 (x widened once per stage) + sw[64][36] fp32 (dequantized weights, scale folded in, exact) + per-column scale cache; 28.7 KB/block. Loads: coalesced uint2 x reads (8 B/thread), uint4 weight reads (32 B per column per stage = one full DRAM sector), 128-bit conflict-free shared reads/writes, register prefetch of stage kc+1 issued before the 64-k compute window. Epilogue: one __float2half_rn per output, 8 B stores. Baseline loop kept as w4a16_gemm_fallback_kernel for other shapes. Deviated from Finder by dropping the x-transpose prep kernel: with fp32 shared data a 16 B shared load costs the same wavefronts as a scalar broadcast load, so the transpose buys nothing; instead sx is stored [row][kk] and loaded straight from x with coalesced 8 B reads.",
+      "error": null,
+      "ms": 0.232447997,
+      "speedup_vs_baseline": 23.38546296443243,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_01/attempt-1/source",
+      "source_hash": "fbb3c0e1c0db90846753c08b9daa0529002644fadf300f86939bbd7d95a86509",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_01/attempt-1/build/kernel"
+    },
+    {
+      "round": 2,
+      "name": "round_02_over-wide-data-types+exposed-load-latency-synchronous-loads+bank-conflicts+missing-reuse+uncoalesced-access",
+      "strategies": [
+        "Over-wide data types",
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Missing reuse",
+        "Uncoalesced access"
+      ],
+      "base_round": 1,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Round 2 repaired. The failure was precision, not the tensor-core mapping: round 2 folded the per-128 scale into the weight before rounding it to FP16, which costs up to 2^-11 relative (about one FP16 ulp, e.g. -28.984375 vs -29). Now shared sB holds only the raw nibble value (q-8) as FP16, which is exact (|q-8|<=8), and the per-128-k scale is applied to the group accumulator in fp32 once every 128 k (KC=64 = half a group, so 8 fma + 8 zeroing + 4 scale LDS per group per thread), giving exactly the reference's dequantize-then-accumulate math with fp32 accumulators and one __float2half_rn per output. Structure kept from the failed attempt: grid n/32 (344 blocks), 256 threads, tile 64x32, sA[64][72]/sB[32][72] fp16 (__align__(16)), ss[32][33], ~15.9 KB/block, mma.sync.m16n8k16.row.col.f32.f16.f16.f32 with Finder's warp/lane mapping, register prefetch of the next chunk, weight staging wcol=4*warp+(lane>>3), wq=lane&7 (full 32 B sectors) and one 16 B STS.",
+      "error": null,
+      "ms": 0.124927998,
+      "speedup_vs_baseline": 43.812372707677575,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_02/attempt-2/source",
+      "source_hash": "36ef1fb108da448f7e0a9f7f83c72a822ce47d3564d9142c4b56312b624811b4",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_02/attempt-2/build/kernel"
+    },
+    {
+      "round": 3,
+      "name": "round_03_exposed-load-latency-synchronous-loads+bank-conflicts+unvectorized-loads+missing-reuse+producer-consumer-conflicts",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Unvectorized loads",
+        "Missing reuse",
+        "Producer-consumer conflicts"
+      ],
+      "base_round": 2,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Applied Finder's four changes on top of round 2 (numerics untouched: sB holds exact (q-8) in FP16, tmp[] accumulates one 128-k group in fp32, acc += tmp*scale in fp32, one __float2half_rn per output). (1) 512 threads, __launch_bounds__(512,2), warp w = rows 16*(w&3) x one 8-column n-tile 8*(w>>2): acc[4]+tmp[4] only, 2 blocks/SM => 32 warps/SM (was 19). (2) KC=128 = one scale group: sA[64][136] + sB[32][136] + ss[32][33] = 28.2 KB/block, 2 uint4 of x + 1 uint32 of weights per thread per chunk, 16-lane-coalesced, half as many barriers, unconditional per-chunk scale flush. (3) ldmatrix.m8n8.x4 replaces the 4 scalar A LDS (byte offset = aaddr + 2*kb); B stays two scalar LDS. Conflict-free verified for both ldmatrix phases, the B pairs and both staging stores (stride 136 halves). (4) register prefetch of the next chunk after the 2nd __syncthreads(), plus double-buffered fragments inside the chunk (step st+1 loaded before step st's mma). Deviation: none of substance; kept __launch_bounds__(512,2) as the register cap (<=64 regs) that guarantees two resident blocks.",
+      "error": null,
+      "ms": 0.0921600014,
+      "speedup_vs_baseline": 55.33888902479986,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_03/attempt-1/source",
+      "source_hash": "c75e3b0bb95d87fbec7c6f9a01ca5712b3dfb7f9efdafb4041aacab1339b9688",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_03/attempt-1/build/kernel"
+    },
+    {
+      "round": 4,
+      "name": "round_04_producer-consumer-conflicts+missing-reuse+bank-conflicts+exposed-load-latency-synchronous-loads+unfused-kernels-intermediate-round-trips-dram",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Missing reuse",
+        "Bank conflicts",
+        "Exposed load latency (synchronous loads)",
+        "Unfused kernels (intermediate round-trips DRAM)"
+      ],
+      "base_round": 3,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Applied Finder's per-mma shared-traffic reduction, keeping round 3 numerics exactly (sB = exact (q-8) in FP16, tmp[] = one 128-k group in fp32, acc += tmp*scale, one __float2half_rn). (1) Two n-tiles per warp: 256 threads / 8 warps, warp w -> rows 16*(w&3), columns 16*(w>>2)+{0..7,8..15}, acc[2][4]+tmp[2][4]; one A ldmatrix.x4 now feeds both mma (shared wavefronts per mma 7.8 -> 4.0). (2) One ldmatrix.x4 for the B fragments of both n-tiles (b0,b1 = tile 0, b2,b3 = tile 1), so each k16 step is 2 ldmatrix + 2 mma. (3) tmp is never zeroed: the first mma of a group writes it from a zero C operand. (4) Dequant via byte_perm + sub.rn.f16x2 (0x6400|v = 1024+v, minus 1032, exact by Sterbenz) instead of I2F/F2F. Deviation: kept KC = 128 (round 3's chunk) instead of 64, because with 256 threads static shared is 27.6 KB/block and 3 blocks/SM (24 warps, __launch_bounds__(256,3), carveout 100) fit; KC=64/5 blocks would have needed a 63.6 KB/block dynamic-shared carveout and 64 chunks of staging. 4 blocks would cap registers at 64 and risk spills. If spills show up, fall back to __launch_bounds__(256,2) or KC=64.",
+      "error": null,
+      "ms": 0.0829439983,
+      "speedup_vs_baseline": 65.53086439528441,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_04/attempt-1/source",
+      "source_hash": "ab135bb7949b4044a6a3cdfc1094b1df8b6bb24481b799536224cca5437c4dd7",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_04/attempt-1/build/kernel"
+    },
+    {
+      "round": 5,
+      "name": "round_05_producer-consumer-conflicts+missing-reuse+exposed-load-latency-synchronous-loads+bank-conflicts",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Missing reuse",
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 3,
+      "summary": "Repair 2: the B-fragment mapping was wrong. Round 4's ldmatrix.x4 for B returns matrix 0/1 = columns nbase+0..7 / nbase+8..15 at k..k+7 and matrix 2/3 = the same two column groups at k+8..k+15, so mma tile 0 needs fb[nt=0]={0,2} and tile 1 needs {1,3}. I had paired {0,1} and {2,3}, mixing the two column halves into the k operands -> garbage. Restored fb[b][nt], fb[b][nt+2]. Also replaced the sA-aliasing reduction buffer with a dedicated __shared__ float red[64][33] (removes the strict-aliasing/WAR hazard; shared is now 37.3 KB/block, still 2 blocks/SM). Everything else is the intended round-5 change: 512 threads = two independent 8-warp k halves (2752 -> 5504 warps, 32 warps/SM, __launch_bounds__(512,2)), KC=64 with zero-C mma_init only on the first chunk of each 128-k group, cp.async.cg x staging, one weight word/thread with a one-chunk-ahead prefetch, named barriers bar.sync{1,2},256 instead of __syncthreads in the k loop, combine once at the end. Numerics, byte_perm dequant, prepare and fallback paths unchanged.",
+      "error": null,
+      "ms": 0.130048007,
+      "speedup_vs_baseline": 40.48818710462822,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_05/attempt-3/source",
+      "source_hash": "808f5f36531093c6fefa612f3d1e31d1a3c026200e10378b0c5813c6744afefe",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_05/attempt-3/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_producer-consumer-conflicts+exposed-load-latency-synchronous-loads+bank-conflicts+unvectorized-loads",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Unvectorized loads"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 6: round 4's structure kept (256 threads / 8 warps, 64x32 tile, 2 n-tiles per warp, KC=128 = one scale group, register prefetch, byte_perm dequant, fp32 group-scale fold, epilogue, prepare and fallback unchanged; numerics identical). What changed: per-chunk instruction count, which is what round 4 was actually limited by. Profile showed 15.7M issued instructions for a 2.42-blocks/SM grid (occupancy is grid-capped at ~19.4 warps, so 18.0 is already near the ceiling), 46% of them pure overhead: (1) the B ldmatrix.x4 matrices are reordered to {c0@k,c0@k+8,c1@k,c1@k+8} so each mma B operand is a consecutive register pair - removes the 26 IMAD.MOV copies per chunk; (2) x/weight global addresses hoisted into per-thread pointers advanced with += (removes ~35 LEA/SHF/IMAD/ISETP); (3) sA rows>=m pre-zeroed once and staging stores predicated (removes 9 CS2R + 6 ISETP); (4) scales staged in shared as float (4 LDS.32, no cvt). I did NOT lower shared memory to 16.6 KB: the 344-block grid gives only 2.42 blocks/SM, so 5 resident blocks cannot raise achieved occupancy and KC=64 would double the staging/barrier instructions. Shared 30.3 KB, launch_bounds(256,3), 72 regs, no spills.",
+      "error": null,
+      "ms": 0.08174400030000001,
+      "speedup_vs_baseline": 66.67449445828011,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_06/attempt-1/source",
+      "source_hash": "c2ab659f7620b1b0f19837fa7f038e6c396630383bb902feb412878b071afcd7",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_06/attempt-1/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_producer-consumer-conflicts+exposed-load-latency-synchronous-loads+bank-conflicts+unvectorized-loads",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Exposed load latency (synchronous loads)",
+        "Bank conflicts",
+        "Unvectorized loads"
+      ],
+      "base_round": 6,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Round 7 repair: the cp.async x pointer stride was wrong (advanced 8 uint4 = 64 halves per chunk instead of KC halves = 16 uint4 = 256 B), so every chunk after the first read x at half the correct k offset. Fixed to xp0 += 16 / xp1 += 16. Everything else is the intended round-7 diet on round 6 (tiling, KC=128, grid 344, 256 threads, launch_bounds(256,3), numerics, prepare and fallback untouched):\n\n1) fa[2][4]/fb[2][4] (runtime `st & 1` index -> IMAD.MOV copies) replaced by two named fragment register sets a0..a3/b0..b3 and na0..na3/nb0..nb3 driven by one fully unrolled 8-step ldA/ldB (+0,+32,+64,...,+224 bytes) + mma sequence; B pairs {b0,b1}/{b2,b3} as in round 6; steps 0 = mma_init (zero C) then mma_acc.\n2) x staging via 4x cp.async.cg.shared.global 16 B (src-size 16 or 0 = zero fill for rows >= m), commit_group + wait_group 0 immediately before the second __syncthreads. Weight words keep the LDG + byte_perm path with a 1-chunk-ahead register prefetch.\n3) Tail branch gone: onext = min(kc+1, NC-1); two 64-bit x pointers (+16 uint4/chunk) and one 32-bit weight index.\n4) sA staging map: xpart = lane&7 with a second unit at +64 halves, so each shared-store phase is one contiguous 128 B run of one padded row and each cp.async is one contiguous 128 B global read; strides 136 kept; sA pre-zeroing dropped (cp.async zero fill covers rows >= m).\n",
+      "error": null,
+      "ms": 0.0876160003,
+      "speedup_vs_baseline": 62.266983556883474,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_07/attempt-2/source",
+      "source_hash": "c19909d7bc608f59d20892decb4a24a2da7669a26cb6a4ea3dc6cd8eb1a2ee22",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_07/attempt-2/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_exposed-load-latency-synchronous-loads+producer-consumer-conflicts+bank-conflicts",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Producer-consumer conflicts",
+        "Bank conflicts"
+      ],
+      "base_round": 7,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 8 = round 7's instruction diet + a real software pipeline (round 7's actual loss). KC = 64 (half a scale group) with DOUBLE-BUFFERED shared: sA[2][64][72] + sB[2][32][72] + ss[32][33] = 31.1 KB/block, __launch_bounds__(256,3) -> 3 blocks/SM, 24 warps, unchanged grid 344. ONE __syncthreads per chunk (was two): cp.async.cg for chunk kc+1 is issued right after the barrier and only waited on at the start of the NEXT chunk, so the x load has a full chunk of compute as slack and the weight LDG two chunks. Prologue issues chunk 0 (one group in flight) and prefetches chunk 0/1 weight words; the k loop is unrolled by pairs (one 128-k scale group) so chunk 2g is the zero-C mma_init half and chunk 2g+1 the flush half - no runtime (kc&1) select, no fragment-array indexing. Stage bases are loop-invariant constants; the loop only advances two x pointers (8 uint4/chunk) and one weight pointer (8 words/chunk); tail indices are clamped, no branch. Kept from round 7: named a/b and na/nb fragment sets, byte_perm+sub.rn.f16x2 dequant, strides 72, numerics (fp32 group scale, one __float2half_rn). Deviation: to keep the no-select property I unrolled the loop by 2 and restructured the prologue into a single stage-0 fill (wait_group 0) instead of Finder's two-commit prologue - the 2nd stage is filled inside iteration 0, which is equivalent and still gives chunk 1 a full chunk of slack.",
+      "error": null,
+      "ms": 0.1047680005,
+      "speedup_vs_baseline": 51.885155763758235,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "f992e783c72041a5a6d6a63c99d04dc198c104aac261875d9e4bd7002366dbbd",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_exposed-load-latency-synchronous-loads+producer-consumer-conflicts+bank-conflicts+unvectorized-loads",
+      "strategies": [
+        "Exposed load latency (synchronous loads)",
+        "Producer-consumer conflicts",
+        "Bank conflicts",
+        "Unvectorized loads"
+      ],
+      "base_round": 7,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 9 = round 7 with exactly one mechanism changed: x staging is back on register-prefetch LDG + STS (round 6's fetch()/publish()), no cp.async/wait_group anywhere. Per chunk (KC=128, two barriers, single-buffered shared): syncthreads, publish (4x STS.128 of x + 2x STS.128 of deq(pw)), syncthreads, fetch (4x LDG.128 + 2x LDG.32, all issued before use), then the unrolled 8-step ldmatrix.x4+mma sequence and the fp32 scale fold. Kept from round 7: named a/na, b/nb fragment sets, staging maps (xpart=lane&7, +64 halves; wcol=t>>3, wq=t&7), strides 136, dequant, mma_init, epilogue, prepare, fallback, grid n/32, 256 threads, launch_bounds(256,3), 29.9 KB shared (3 blocks/SM). New: scales as ss[33][34] indexed [group][column] so each lane gets two adjacent scales with one LDS.64. Deviations: instead of the clamped onext index I peeled the last chunk out of the loop (no branch, no extra ALU, no out-of-bounds prefetch), and rows>=m now store the clamped duplicate row unconditionally instead of being predicated (their outputs are dropped by the epilogue guards).",
+      "error": null,
+      "ms": 0.0829439983,
+      "speedup_vs_baseline": 65.79629704202482,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "e55630c5c8b05881fb28a4d2db4c40fdc840b9f0d5fd5b5a2f28492b75582e96",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_09/attempt-1/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_producer-consumer-conflicts+missing-reuse+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "Missing reuse",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 9,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 10: round 9's inner loop with k split in half across two blocks (grid 2*n/32 = 688, 256 threads). 5 blocks/SM (__launch_bounds__(256,5), shared 16136 B/block) = 40 warps/SM, still ONE wave (688 <= 710 slots); 4 blocks/SM was rejected because 688 > 568 slots would need 2 waves and a 120-block tail at 1 block/SM. KC=64 = half a scale group: mma_init on the even chunk, mma_acc on the odd one, fp32 scale fold once per 128-k group. x prefetch halved to 2 uint4 and the fragment double-buffering dropped (single a/b set) to reach ~48-51 registers. sA and sB merged into one sAB[96][72] shared array with asm-immediate store offsets (saves 2 address registers); row stride 72 halves keeps every store and ldmatrix phase conflict-free. Blocks write fp32 partials to a __device__ g_part[2][352][64][32] buffer (fully coalesced sectors); w4a16_reduce_kernel (1376 blocks) adds the two halves and rounds once to FP16. Numerics identical to round 9. prepare and fallback untouched; fast-path guard now needs k % 256 == 0, n/32 <= 352.",
+      "error": null,
+      "ms": 0.125024002,
+      "speedup_vs_baseline": 43.74916781979192,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_10/attempt-1/source",
+      "source_hash": "1c7388d1083051687717fa041549188ae96c2429158fc5fde24b01cc27e451e8",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_10/attempt-1/build/kernel"
+    },
+    {
+      "round": 11,
+      "name": "round_11_missing-reuse+producer-consumer-conflicts+uncoalesced-access+exposed-load-latency-synchronous-loads",
+      "strategies": [
+        "Missing reuse",
+        "Producer-consumer conflicts",
+        "Uncoalesced access",
+        "Exposed load latency (synchronous loads)"
+      ],
+      "base_round": 9,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 11 = round 9 with one structural change: the column tile doubles to 64 (grid n/64 = 172 blocks, one wave), so x is read 172 instead of 344 times and the L2->L1 x traffic halves. 512 threads / 16 warps, __launch_bounds__(512,2); warp tile unchanged (arow = 16*(wrp&3), nbase = 16*(wrp>>2), two n-tiles, acc[2][4]+tmp[2][4]). Shared: sA[64][136], sB[64][136], ss[33][66] float = 43.5 KB/block (2 blocks/SM, 87 KB of the 99 KB carveout). Staging stays register-prefetch LDG+STS with the same conflict-free maps adapted to 512 threads: x = 2 uint4 per thread (row t>>4 and +32, unit t&15; 16 lanes = one 256-B row), weights = col t>>3, words q and q+8, scales = sc t&63, g t>>6. KC=128, two barriers per chunk, mma_init per chunk, fp32 scale fold, numerics identical. Deviation: Finder allowed the double-buffered fragment sets if they fit in 64 registers; to guarantee 2 resident blocks (172 blocks must stay one wave) I used the single a/b set with one ldmatrix A + B right before each mma pair, as round 10 measured at 48 registers.",
+      "error": null,
+      "ms": 0.0860159993,
+      "speedup_vs_baseline": 59.36309455861895,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_11/attempt-1/source",
+      "source_hash": "cb35fca716d98ab010945d7a1bff348e97401a6463c38c6139d9ed41200f9d3a",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T013000Z_w4a16_gemm_m64only_rlm_persistent_finder_30rounds/internal/rounds/round_11/attempt-1/build/kernel"
+    }
+  ],
+  "best": 6,
+  "round": 11,
+  "usage": {
+    "llm_calls": 179,
+    "gpu_invocations": 191,
+    "cost_usd": 1.0197185180000001,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 6773.1196190249975,
+    "input_tokens": 7142812,
+    "output_tokens": 1087493,
+    "reasoning_tokens": 955851,
+    "reasoning_tokens_reported_responses": 178,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "device": {
+    "sm_clock_khz": 2505000.0,
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "memory_bus_width_bits": 384.0,
+    "l2_cache_bytes": 100663296.0,
+    "blocks_per_sm_max": 24.0,
+    "registers_per_sm": 65536.0,
+    "registers_per_thread_max": 255.0,
+    "shared_memory_per_block_bytes": 49152.0,
+    "shared_memory_per_block_optin_bytes": 101376.0,
+    "shared_memory_per_sm_bytes": 102400.0,
+    "threads_per_block_max": 1024.0,
+    "threads_per_sm_max": 1536.0,
+    "memory_clock_khz": 10001000.0,
+    "sm_count": 142.0,
+    "warp_size": 32.0
+  },
+  "baseline_ready": true,
+  "reason": "Original validated and measured"
+}

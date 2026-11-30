@@ -1,0 +1,1 @@
+Same as previous (BK=64 XOR-swizzled shared layout, ldmatrix.x4.trans for B, register double-buffered fragments, two-kernel split-K reduce) with the B-fragment chunk index fixed to include the warp n-offset.

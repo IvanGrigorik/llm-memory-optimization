@@ -17,7 +17,7 @@ namespace driver_shape {
 constexpr long long M = @M@, N = @N@, K = @K@;  // the only shape this benchmark runs
 constexpr int SIZE = @SIZE@;                     // the --size value of every case
 constexpr int TILE = 32;                         // reference kernel tile
-static_assert(M % TILE == 0 && N % TILE == 0 && K % TILE == 0, "reference kernel needs multiples of 32");
+static_assert(N % TILE == 0 && K % TILE == 0, "reference kernel needs N and K in multiples of 32");
 }  // namespace driver_shape
 
 static void check_cuda(cudaError_t status) {
@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(1024) reference_check(const __half* __restrict
     const long long row = blockIdx.y * TILE + threadIdx.y, col = blockIdx.x * TILE + threadIdx.x;
     double sum = 0.0, magnitude = 0.0;
     for (long long k0 = 0; k0 < K; k0 += TILE) {
-        As[threadIdx.y][threadIdx.x] = __half2float(A[row * K + k0 + threadIdx.x]);
+        As[threadIdx.y][threadIdx.x] = row < M ? __half2float(A[row * K + k0 + threadIdx.x]) : 0.0f;  // rows past M only load B
         Bs[threadIdx.y][threadIdx.x] = __half2float(B[(k0 + threadIdx.y) * N + col]);
         __syncthreads();
         float part = 0.0f, part_magnitude = 0.0f;
@@ -108,6 +108,7 @@ __global__ void __launch_bounds__(1024) reference_check(const __half* __restrict
         magnitude += part_magnitude;
         __syncthreads();
     }
+    if (row >= M) return;
     const long long index = row * N + col;
     const float got = C[index];
     const double error = fabs(double(got) - sum), allowed = tolerance(magnitude, sum);
@@ -214,7 +215,7 @@ int main(int argc, char** argv) {
             std::vector<double> spot(PICKS * PICKS, 0.0);
             if (!sanitized) {
                 check_cuda(cudaMemcpy(dverdict.data, &verdict, sizeof verdict, cudaMemcpyHostToDevice));
-                reference_check<<<dim3(N / TILE, M / TILE), dim3(TILE, TILE)>>>(
+                reference_check<<<dim3(N / TILE, (M + TILE - 1) / TILE), dim3(TILE, TILE)>>>(
                     A, B, C, static_cast<int*>(drow.data), static_cast<int*>(dcol.data), PICKS,
                     static_cast<double*>(dspot.data), static_cast<Verdict*>(dverdict.data));
                 check_cuda(cudaGetLastError());

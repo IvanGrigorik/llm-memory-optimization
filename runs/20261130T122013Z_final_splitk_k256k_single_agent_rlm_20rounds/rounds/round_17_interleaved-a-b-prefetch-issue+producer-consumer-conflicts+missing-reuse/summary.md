@@ -1,0 +1,1 @@
+Round-4 kernel with the A and B cp.async issues interleaved (A0,B0,A1,B1,A2,A3) instead of all-A-then-all-B, so the first B requests (the smaller tile, needed by the earliest ldmatrix.x4.trans) start earlier in the same stage, plus 2x unroll of the k-loop for constant buffer parities.

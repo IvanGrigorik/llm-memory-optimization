@@ -1,0 +1,1 @@
+Fixes the scratch-slot race: each helper now takes whole tile k-tails (never split between two blocks). Sizes are balanced for the makespan: main blocks 946 k-tiles (4 chunks x 32 tiles = 128 blocks), helpers the last 312 k-tiles of 2-3 tiles each (<=936), so the makespan drops from 1024 to 946 k-tiles while all 142 SMs stay busy and concurrent blocks stay k-aligned for L2 reuse.

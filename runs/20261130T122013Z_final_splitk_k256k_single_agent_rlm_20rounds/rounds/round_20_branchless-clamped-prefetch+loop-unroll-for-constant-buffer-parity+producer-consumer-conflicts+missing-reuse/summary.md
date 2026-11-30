@@ -1,0 +1,1 @@
+Final combination of the three individually-neutral refinements on the 2.676 ms kernel: branchless clamped prefetch (removes the tail branch from the hot loop), k-loop unrolled by 2 (both double-buffer parities become immediates) and a 100% shared-memory carveout request. Same 256x128x64 tile, 16 warps of 32x64, 2-stage cp.async, XOR-swizzled shared layout, split-K=4.

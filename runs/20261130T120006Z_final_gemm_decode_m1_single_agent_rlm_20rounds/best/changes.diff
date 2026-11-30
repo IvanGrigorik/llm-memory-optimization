@@ -1,0 +1,137 @@
+--- a/kernel.cuh
++++ b/kernel.cuh
+@@ -1,68 +1,83 @@
+-// Baseline FP16 x FP16 -> FP32 GEMM on tensor cores (WMMA) for one fixed shape. Only this file is editable.
++
++// Round 17: 224 blocks x 512 threads, 256-column tiles (16 k-lanes), two blocks per SM on 112 SMs -> 32 warps per SM with running pointers.
+ #pragma once
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+-#include <mma.h>
++#include <cstdint>
+ #include <cstddef>
+ 
+-namespace gemm_baseline {
+-constexpr int M = 1, N = 28672, K = 8192;                 // the only shape this kernel must handle
+-constexpr int BM = 64, BN = 64, BK = 16, THREADS = 128;  // 4 warps in a 2x2 layout, 32x32 outputs each
+-constexpr bool ROW_TAIL = M % BM != 0;                   // only rows can be ragged for these shapes
+-static_assert(N % BN == 0 && K % BK == 0, "N and K must be multiples of the tile");
+-}  // namespace gemm_baseline
++namespace gk {
++constexpr int N = 28672, K = 8192;
++constexpr int BN = 256, THREADS = 512, UNROLL = 8;
++constexpr int COLS = BN / 8;                // threads per k-row segment (16 B each)
++constexpr int KLANES = THREADS / COLS;      // independent k-lanes per block
++constexpr int AN = UNROLL / 8;              // 16-B A chunks per thread per k-step
++constexpr int KSTEP = KLANES * UNROLL;
++constexpr int KV = N / 8;                   // uint4 per B row
++constexpr int NB = N / BN;
++constexpr int NIT = K / KSTEP;
++static_assert(K % KSTEP == 0, "");
++}
+ 
+-// C[M,N] = A[M,K] * B[K,N], all row-major.
+-__global__ void __launch_bounds__(128) gemm_kernel(const __half* __restrict__ A, const __half* __restrict__ B,
+-                                                   float* __restrict__ C) {
+-    using namespace nvcuda;
+-    using namespace gemm_baseline;
+-    __shared__ __align__(32) __half As[BM][BK];
+-    __shared__ __align__(32) __half Bs[BK][BN];
+-    __shared__ __align__(32) float Cs[THREADS / 32][16][16];
++__global__ void __launch_bounds__(gk::THREADS) gemm_kernel(const __half* __restrict__ A,
++                                                           const __half* __restrict__ B,
++                                                           float* __restrict__ C) {
++    using namespace gk;
++    __shared__ float red[KLANES][BN + 1];
+ 
+-    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+-    const int wm = warp / 2, wn = warp % 2;
+-    const int bm = blockIdx.y * BM, bn = blockIdx.x * BN;
++    const int tid = threadIdx.x;
++    const int tx = tid % COLS;
++    const int ty = tid / COLS;
++    const int bn = blockIdx.x * BN;
+ 
+-    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[2];
+-    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b[2];
+-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+-    for (int i = 0; i < 2; ++i)
+-        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
++    float acc[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) acc[j] = 0.f;
+ 
+-    const __half zero = __float2half(0.0f);
+-    for (int k0 = 0; k0 < K; k0 += BK) {
+-        for (int e = tid; e < BM * BK; e += THREADS) {
+-            const int r = e / BK, c = e % BK, gr = bm + r;
+-            As[r][c] = (!ROW_TAIL || gr < M) ? A[static_cast<std::size_t>(gr) * K + k0 + c] : zero;
++    const uint4* bp = reinterpret_cast<const uint4*>(B) + (std::size_t)(ty * UNROLL) * KV + (bn / 8) + tx;
++    const uint4* ap = reinterpret_cast<const uint4*>(A) + ty * AN;
++
++#pragma unroll 1
++    for (int it = 0; it < NIT; ++it) {
++        uint4 v[UNROLL];
++#pragma unroll
++        for (int u = 0; u < UNROLL; ++u) v[u] = __ldcs(bp + (std::size_t)u * KV);
++        uint4 a8[AN];
++#pragma unroll
++        for (int c = 0; c < AN; ++c) a8[c] = __ldg(ap + c);
++        const __half2* ah = reinterpret_cast<const __half2*>(a8);
++        float af[UNROLL];
++#pragma unroll
++        for (int u = 0; u < UNROLL; ++u) {
++            const float2 f = __half22float2(ah[u >> 1]);
++            af[u] = (u & 1) ? f.y : f.x;
+         }
+-        for (int e = tid; e < BK * BN; e += THREADS) {
+-            const int r = e / BN, c = e % BN;
+-            Bs[r][c] = B[static_cast<std::size_t>(k0 + r) * N + bn + c];
++#pragma unroll
++        for (int u = 0; u < UNROLL; ++u) {
++            const float a = af[u];
++            const __half2* h = reinterpret_cast<const __half2*>(&v[u]);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float2 f = __half22float2(h[j]);
++                acc[2 * j]     = fmaf(a, f.x, acc[2 * j]);
++                acc[2 * j + 1] = fmaf(a, f.y, acc[2 * j + 1]);
++            }
+         }
+-        __syncthreads();
+-        for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(a[i], &As[wm * 32 + i * 16][0], BK);
+-        for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], &Bs[0][wn * 32 + j * 16], BN);
+-        for (int i = 0; i < 2; ++i)
+-            for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+-        __syncthreads();
++        bp += (std::size_t)KSTEP * KV;
++        ap += KLANES * AN;
+     }
+ 
+-    for (int i = 0; i < 2; ++i)
+-        for (int j = 0; j < 2; ++j) {
+-            wmma::store_matrix_sync(&Cs[warp][0][0], acc[i][j], 16, wmma::mem_row_major);
+-            __syncwarp();
+-            for (int e = lane; e < 256; e += 32) {
+-                const int r = bm + wm * 32 + i * 16 + e / 16, c = bn + wn * 32 + j * 16 + e % 16;
+-                if (!ROW_TAIL || r < M) C[static_cast<std::size_t>(r) * N + c] = Cs[warp][e / 16][e % 16];
+-            }
+-            __syncwarp();
+-        }
++#pragma unroll
++    for (int j = 0; j < 8; ++j) red[ty][tx * 8 + j] = acc[j];
++    __syncthreads();
++    if (tid < BN) {
++        float s = 0.f;
++#pragma unroll
++        for (int t = 0; t < KLANES; ++t) s += red[t][tid];
++        C[bn + tid] = s;
++    }
+ }
+ 
+ inline void launch_gemm(const __half* A, const __half* B, float* C, cudaStream_t stream) {
+-    using namespace gemm_baseline;
+-    const dim3 grid(N / BN, (M + BM - 1) / BM);
+-    gemm_kernel<<<grid, THREADS, 0, stream>>>(A, B, C);
++    gemm_kernel<<<gk::NB, gk::THREADS, 0, stream>>>(A, B, C);
+ }

@@ -1,0 +1,1 @@
+Fewer, larger blocks: 56 blocks of 1024 threads (512-column tiles, 32 k-lanes, 8 consecutive k-rows per thread). Halves the block count again while keeping ~7 MB of in-flight bytes device-wide and the same fully coalesced 512-B-per-warp row segments; tests whether fewer, longer-running DRAM streams beat the 112-block grid.

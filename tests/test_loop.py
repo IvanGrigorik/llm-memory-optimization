@@ -275,3 +275,28 @@ def test_finder_step_limit_records_a_failed_round(experiment, monkeypatch):
     assert state["status"] == "complete"
     result = results(path, "round_01_no-selection")
     assert result["correct"] is False and "Finder did not return" in result["correctness"]["error"]
+
+
+def test_cudaforge_method_judges_then_codes_on_the_previous_round(experiment, monkeypatch):
+    from memopt import cudaforge
+    _, _, path, _ = experiment
+    monkeypatch.setattr(cudaforge, "collect_metrics", lambda *args: {"dram__bytes_read.sum": "42"})
+    judge = '```json\n{"bottleneck": "b", "optimisation method": "Coalesce the loads", "modification plan": "p"}\n```'
+    state, model = run(experiment, monkeypatch, [
+        judge, "Here it is:\n```cpp\n" + kernel(0.5) + "```",        # round 1: optimise round 0
+        judge, "no code in this reply",                              # round 2: Coder fails
+        '{"critical_issue": "missing code"}', "```cpp\n" + kernel(0.25) + "```",  # round 3: repair
+    ], mode="profiler_guided", method="cudaforge", limits={"max_rounds": 3})
+    rounds = state["rounds"]
+    assert [r["correct"] for r in rounds] == [True, True, False, True]
+    assert rounds[1]["strategies"] == ["Coalesce the loads"] and rounds[1]["base_round"] == 0
+    assert rounds[3]["strategies"] == ["CudaForge repair"] and rounds[3]["base_round"] == 2
+    assert state["best"] == 3 and state["status"] == "complete"
+    # The Judge sees the metrics and the current kernel; the repair works on the fastest correct kernel
+    # because the failed round left no code.
+    assert '"dram__bytes_read.sum": "42"' in model.requests[0][-1]["content"]
+    assert "ms=0.5" in model.requests[2][-1]["content"] and "ms=0.5" in model.requests[5][-1]["content"]
+    assert "Coder returned no code block" in model.requests[4][-1]["content"]
+    assert all("tools" not in options or not options["tools"] for options in model.options)
+    calls = json.loads((path / "internal/rounds/round_01/cudaforge_calls.json").read_text())
+    assert [call["agent"] for call in calls] == ["judge", "coder"]

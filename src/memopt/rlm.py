@@ -40,6 +40,7 @@ from .profiling import Profiler
 CORE_PROMPTS = Path(RLM_Agent_Core.__file__).with_name("runtime_prompts")
 VALIDATION_RETRIES = 3  # Controller rejections of a schema-valid answer.json before the call fails.
 MAX_KERNEL_CHARS = 200_000
+MAX_INSTRUCTION_CHARS = 8000  # The persistent Finder's instructions to Fixer.
 
 
 def enabled(config: dict) -> bool:
@@ -194,6 +195,12 @@ class RLMAgent:
                 continue
             return self._save("success", result.answer, None)
         return self._save("failed", None, "The controller rejected answer.json too many times")
+
+    def new_task(self) -> None:
+        """Before another task for an agent that lives across rounds: a turn limit reached in an earlier task
+        asked the agent to finish and switched its tools off; the new task starts with its tools and a full budget."""
+        self.core._finalization_started = False
+        self.core.broker._tools_enabled = True
 
     def continue_from(self, previous: Path, trace: dict) -> dict:
         """Continue an earlier session of this role instead of starting over.
@@ -389,6 +396,99 @@ def agents(store, state: dict, model, guidance, harness, tools, work: Path, numb
     fixer = RLMAgent("fixer", work, model, config, tools.budget, [read], fixer_schema(),
                      guidance.system_prompt(prompt("fixer", "system_rlm.md")), number)
     return finder, fixer
+
+
+def persistent_finder_schema(strategies: list[str]) -> dict:
+    """The Finder that lives for the whole run: the controller checks base_round against the current rounds."""
+    return {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+            "additionalProperties": False, "required": ["base_round", "strategies", "instructions"],
+            "properties": {
+                "base_round": {"type": "integer", "minimum": 0,
+                               "description": "A correct round whose kernel Fixer edits."},
+                "strategies": {"type": "array", "minItems": 1, "maxItems": 6, "uniqueItems": True,
+                               "items": {"type": "string", "minLength": 1, "maxLength": 60},
+                               "description": "In priority order: exact catalog strategy names ("
+                                              + ", ".join(strategies) + "), or short names of strategies you created."},
+                "instructions": {"type": "string", "minLength": 1, "maxLength": MAX_INSTRUCTION_CHARS,
+                                 "description": "What Fixer must change in that kernel, specifically."}}}
+
+
+def persistent_finder(store, state: dict, model, guidance, harness, tools, work: Path, system: str,
+                      session_number: int, on_trace) -> RLMAgent:
+    """One Finder for the whole run (`rlm.persistent_finder`): the same conversation and Python state every round."""
+    config = state["config"]
+    finder_tools = [
+        ("read_kernel", tools.kernel_code, "Return the kernel file of a finished round (failed rounds too)."),
+        ("read_summary", tools.read_summary,
+         "Return Fixer's summary and the correctness and performance results of a round."),
+    ]
+    if config["mode"] == "profiler_guided":
+        finder_tools.append(("profile_kernel", profile_tool(store, state, harness, tools, work / "finder_workspace"),
+                             "Profile a correct round with Nsight Compute's full set; return its JSON file's path."))
+    return RLMAgent("finder", work, model, config, tools.budget, finder_tools,
+                    persistent_finder_schema(list(guidance.catalog)), guidance.system_prompt(system), session_number,
+                    on_trace=on_trace, run_id=f"finder-session-{session_number:02d}")
+
+
+def instructed_fixer(store, state: dict, model, guidance, harness, tools, work: Path, system: str, number: int,
+                     base: int) -> RLMAgent:
+    """A new Fixer for one round under a persistent Finder: it reads only the kernel it was assigned, and it can
+    profile earlier correct rounds."""
+    config = state["config"]
+
+    def read_kernel(round) -> str:
+        if round != base:
+            raise ValueError(f"Finder assigned round {base}; only that round's kernel is readable")
+        return tools.kernel_code(round)
+
+    fixer_tools = [("read_kernel", read_kernel, "Return the kernel file of the round Finder assigned.")]
+    if config["mode"] == "profiler_guided":
+        fixer_tools.append(("profile_kernel", profile_tool(store, state, harness, tools, work / "fixer_workspace"),
+                            "Profile a correct round with Nsight Compute's full set; return its JSON file's path."))
+    return RLMAgent("fixer", work, model, config, tools.budget, fixer_tools, fixer_schema(),
+                    guidance.system_prompt(system), number)
+
+
+MAX_REPORTED_STRATEGIES = 10
+STRATEGY_TEXT_CHARS = 1500
+
+
+def strategies_schema(catalog: list[str]) -> dict:
+    """The end-of-run report (`rlm.report_strategies`): the strategies the fastest kernel uses."""
+    text = {"type": "string", "minLength": 1, "maxLength": STRATEGY_TEXT_CHARS}
+    return {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+            "additionalProperties": False, "required": ["strategies"],
+            "properties": {"strategies": {
+                "type": "array", "minItems": 1, "maxItems": MAX_REPORTED_STRATEGIES,
+                "items": {"type": "object", "additionalProperties": False,
+                          "required": ["name", "profiling_signature", "fix", "why_it_helps", "catalog_entry",
+                                       "introduced_in_round"],
+                          "properties": {
+                              "name": {"type": "string", "minLength": 1, "maxLength": 60,
+                                       "description": "A short name, a few words."},
+                              "profiling_signature": {**text, "description": "The measured values that show the problem this strategy solves."},
+                              "fix": {**text, "description": "What the fastest kernel does in its code."},
+                              "why_it_helps": {**text, "description": "The mechanism, in a sentence or two."},
+                              "catalog_entry": {"type": "string", "enum": [*catalog, "new"],
+                                                "description": "The catalog strategy this is, or \"new\" if the catalog has none."},
+                              "introduced_in_round": {"type": "integer", "minimum": 1,
+                                                      "description": "The correct round whose kernel first used it."}}}}}}
+
+
+STRATEGIES_TASK = """The optimization rounds are over. The fastest correct kernel is round {best} ({speedup} vs the original kernel).
+
+Read that kernel again with `await read_kernel({best})` and list the strategies its code uses. List what is in the code of that kernel as it stands, not ideas that were tried and dropped, and not the history of the run.
+
+For each strategy give:
+
+- `name`: a short name, a few words.
+- `profiling_signature`: the measured values that show the problem this strategy solves, as you saw them in the profiles of this run.
+- `fix`: what the kernel does in its code.
+- `why_it_helps`: the mechanism, in a sentence or two.
+- `catalog_entry`: the exact name of the catalog strategy this is, or "new" if the catalog has no such strategy.
+- `introduced_in_round`: the correct round whose kernel first used it.
+
+List each strategy once, the most important first, at most {limit}. Finish by writing answer.json as {{"strategies": [...]}} and replying with a short confirmation."""
 
 
 def single_agent_schema() -> dict:

@@ -1,0 +1,1 @@
+Same 2-blocks-per-SM design as previous (128x128x32, 3-stage cp.async = 48 KB, 256 threads, split-K=4, 256 blocks), with the shared-memory stage stride fixed to 8192 B (the A and B tiles are each 8 KB) and B's second-half cp.async offset fixed to 128 B.

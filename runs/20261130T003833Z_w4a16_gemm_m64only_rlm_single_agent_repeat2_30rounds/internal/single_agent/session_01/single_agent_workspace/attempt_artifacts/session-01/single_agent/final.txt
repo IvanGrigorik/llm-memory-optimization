@@ -1,0 +1,7 @@
+All 30 rounds are complete and `answer.json` is written and validated.
+
+**Result: 5.468 ms → 0.0941 ms, a 58.1× speedup** (round 17 at 0.09421 ms; rounds 25 and 28 match it within noise).
+
+The winning kernel is a tensor-core W4A16 GEMM: 64×64 block tile, 16 warps (one `m16` row tile × one `n16` column pair each), two 512-thread blocks resident per SM (32 warps, 46080 B shared memory). Its key trick is **splitting the pipeline depth per operand** — 3 `cp.async` stages for activations but only 2 for the decoded weights — which is exactly what permits a *single* `__syncthreads` per k-step. Nibbles decode to fp16 integers with one XOR per word, the fp16 group scale is applied in fp32 between groups, packed weights ride in 8 compile-time-indexed register slots prefetched 8 steps ahead with L1-bypassing loads, and all per-step address math is hoisted into incremented pointers.
+
+The single biggest win came from the profiler: a runtime-indexed local array of prefetched weights was **spilling to local memory** (49 MB of traffic, 46% of stall samples) — replacing it with by-value structs plus an 8× unrolled loop took the kernel from 0.119 ms to 0.094 ms. Dead ends are documented too: BN=80 for one block per SM, 32-warp single blocks, pre-barrier refills, and folding the scale into fp16 weights (breaks the exact-rounding tolerance) were all slower or incorrect.

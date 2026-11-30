@@ -1,0 +1,1 @@
+Moved to 128-column tiles with 512 threads (224 blocks, all resident, two blocks on most SMs, better SM load balance than the 112-block grid) and replaced the per-load 64-bit index arithmetic with running pointers so each of the 8 in-flight 16-B __ldcs loads needs only an immediate offset. A pointer advance fixed (KSTEP/8 chunks per iteration). Padded epilogue reduction kept.

@@ -1,0 +1,19 @@
+BASE: round 17 (0.5304 ms) - the fastest correct round, and the current best design. It is ONE barrier, no staging, ideal sectors, 40 registers, 96.6 % of peak-sustained DRAM read, 97.13 % of DRAM cycles active. Rounds 11-16 all failed to beat it. HARD FACTS - do not re-test: traffic is minimal (469.8 MB, B read exactly once, no reuse is possible since B is 448 MiB and L2 is 100 MB); per-warp loads must be ONE contiguous 512 B run of ONE k row (round 13's 16-row span cost 3.1x); in-flight depth, warp count, occupancy, blocks per SM, row-run length, shared-vs-L1 A, double buffering, full unroll and k-order rotation are all neutral. The ~15 us of DRAM idle left is refresh/ramp: at most ~0.5 % of headroom remains, so this round is a single, isolated cache-policy experiment with a revert rule.
+
+CHANGE (one line of policy, nothing else): load B with `__ldlu` (last-use) instead of `__ldcs` (evict-first).
+- B is read EXACTLY ONCE and never again by anyone. `__ldcs` (LDG.E.EF) marks the line evict-first but keeps it resident and valid in L2 until evicted; `__ldlu` (LDG.E.LU) tells the hardware the line will never be used again, so it can be invalidated/dropped immediately after the read instead of lingering and later occupying L2 tag/eviction work while 448 MB streams through.
+- Concretely, in round 17's k loop, replace every
+  `v[u] = __ldcs(reinterpret_cast<const int4*>(bp + (std::size_t)u * N));`
+  with
+  `v[u] = __ldlu(reinterpret_cast<const int4*>(bp + (std::size_t)u * N));`
+  (if `__ldlu` does not accept `int4` in this toolchain, use the inline PTX form `ld.global.lu.v4.u32 {%0,%1,%2,%3}, [%4];` on a `int4`, or, if that also fails, report it and keep `__ldcs`.)
+- The load MUST still compile to exactly ONE 128-bit instruction per 16 B (`LDG.E.LU.128`), 16 of them per iteration. If the SASS shows 2 x 64-bit or 4 x 32-bit loads, revert to `__ldcs` immediately - a narrower load is strictly worse.
+
+EVERYTHING ELSE STAYS BYTE-IDENTICAL TO ROUND 17: BN = 256, NB = N/BN = 112 blocks (grid = 112, one block per SM), THREADS = 512, VEC = 8, NSLOT = 32 (`s = threadIdx.x % 32`), KGRP = 16 (`g = threadIdx.x / 32`), KC = 512, UNROLL = 16 consecutive rows per thread per iteration, ASTEP = 256, NCHUNK = 32, `__launch_bounds__(512)`, the `__ldg`/`load_a16` A broadcast from global with no staging and no prologue barrier, `accum8` with `__half22float2` + 8 FP32 `fmaf`, the `__shared__` 16 KB `sA` reduce buffer, the SINGLE `__syncthreads()` before the final sum (do not add any barrier back), `__stcs` for the C stores, `__restrict__` pointers, the literal kernel name `gemm_kernel`, and `launch_gemm(const __half* A, const __half* B, float* C, cudaStream_t stream)` launching a single `gemm_kernel<<<NB, THREADS, 0, stream>>>(A, B, C)`. No atomics, no memset, no cudaMalloc, no static or `__device__` state, no second kernel, no value-dependent branching, no input mutation.
+
+WHY IT MIGHT WIN: B is 99.9 % of all traffic and is pure streaming. Dropping lines on use instead of evict-first can shave L2 bookkeeping and, more importantly, keeps the tiny A working set (16 KB) resident in L1/L2 without any competition. Expected gain ≤0.5 %; a null result is equally useful and closes the cache-policy question.
+
+PITFALLS:
+- This is a policy change ONLY. Do not touch tiling, thread mapping, the epilogue, the barrier count or the A path. Rounds 11-16 already swept those.
+- Verify and report: the SASS load mnemonic and width per iteration (must be 16 x 128-bit `LDG.E.LU.128`), registers per thread, spill or not, plus dram__bytes_read.sum, dram__bytes_read.pct_of_peak_sustained_elapsed and dram__cycles_active.
+- If the time is not below 0.5304 ms, say so plainly in the summary and note that round 17's `__ldcs` should be kept - the next round will either restore round 17 exactly or try one final register-budget variant.

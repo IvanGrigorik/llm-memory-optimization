@@ -296,3 +296,137 @@ def test_resumed_single_agent_continues_the_same_conversation_and_variables(expe
     later = json.loads((path / "internal/rounds/round_02/single_agent_trace.json").read_text())
     assert later["session"] == "session_02.json"
     assert sum(step.get("step_number") is not None for step in later["steps"]) == 2  # only this round's turns
+
+
+PERSISTENT = {"enabled": True, "persistent_finder": True, "kernel_python": sys.executable, "context_window": 128000}
+
+
+def plan(base, text, extra=""):
+    value = {"base_round": base, "strategies": ["Uncoalesced access"], "instructions": text}
+    return cell(f"import json\n{extra}\njson.dump({value!r}, open('answer.json', 'w'))")
+
+
+def write(code, summary="did it"):
+    value = {"kernel": code, "summary": summary}
+    return cell(f"import json\njson.dump({value!r}, open('answer.json', 'w'))")
+
+
+def test_persistent_finder_plans_every_round_and_a_new_fixer_follows_its_instructions(experiment, monkeypatch):
+    from test_loop import kernel
+    _, _, path, _ = experiment
+
+    class FullProfiler:
+        def __init__(self, *args):
+            pass
+
+        def collect_full(self, binary, source_hash, output_dir, case=None):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / "profile.json").write_text(json.dumps({"metrics": {}, "sections": [], "rules": [], "source": []}))
+
+    monkeypatch.setattr(rlm, "Profiler", FullProfiler)
+    actions = [
+        # Round 1. Finder keeps a note in a variable; Fixer may read only the assigned round and may profile.
+        plan(0, "Make the loads contiguous.", "note = 'first plan'"), "Done.",
+        cell("base = await read_kernel(0)\np = await profile_kernel(0)\nprint(p)"),
+        write(kernel(0.5)), "Done.",
+        # Round 2. The same Finder still has its variable; the new Fixer has none of round 1's Fixer.
+        plan(1, "Pad the tile rows.", "print(note)"), "Done.",
+        cell("try:\n    await read_kernel(0)\nexcept Exception as error:\n    print('refused', 'base' in globals())"),
+        write(kernel(0.25)), "Done.",
+    ]
+    state, model = run(experiment, monkeypatch, actions, mode="profiler_guided", limits={"max_rounds": 2},
+                       rlm=PERSISTENT)
+    assert state["status"] == "complete", state.get("reason")
+    assert state["best"] == 2 and [entry["base_round"] for entry in state["rounds"]] == [None, 0, 1]
+    requests = model.requests
+    # Finder's second round is the same conversation, told how round 1 went.
+    second = requests[5]
+    users = [m["content"] for m in second if m["role"] == "user"]
+    assert "Plan this round" in users[0] and users[-1].startswith("# Result of round 1")
+    assert "correct" in users[-1] and "did it" in users[-1] and "this is round 2 of 2" in users[-1]
+    assert sum(m["role"] == "assistant" for m in second) == 2
+    assert "first plan" in tool_outputs(requests[6])[-1]
+    # Each Fixer starts fresh with Finder's instructions.
+    first_fixer, second_fixer = requests[2], requests[7]
+    assert "## Finder's instructions" in first_fixer[1]["content"] and "Make the loads contiguous." in first_fixer[1]["content"]
+    assert "Pad the tile rows." in second_fixer[1]["content"] and len(second_fixer) == 2
+    assert "profiles/round_00.json" in tool_outputs(requests[3])[0]
+    assert "refused False" in tool_outputs(requests[8])[0]
+    assert "Finder, the analyst who plans the run" in first_fixer[0]["content"]
+    # One Finder conversation for the run; each round folder has its own part of it.
+    whole = json.loads((path / "internal/finder/session_01.json").read_text())
+    assert sum(step.get("step_number") is not None for step in whole["steps"]) == 4
+    part = json.loads((path / "internal/rounds/round_02/finder_trace.json").read_text())
+    assert sum(step.get("step_number") is not None for step in part["steps"]) == 2
+    assert (path / "internal/rounds/round_02/finder_instructions.md").read_text() == "Pad the tile rows."
+
+
+def test_persistent_finder_is_told_about_a_failed_round(experiment, monkeypatch):
+    from test_loop import kernel
+    actions = [plan(0, "First idea."), "Done.", write(kernel(1.0, "WRONG"), "tried"), "Done.",
+               plan(0, "Second idea."), "Done.", write(kernel(0.5), "tried"), "Done."]
+    state, model = run(experiment, monkeypatch, actions, limits={"max_rounds": 2, "max_repairs": 0}, rlm=PERSISTENT)
+    assert state["status"] == "complete", state.get("reason")
+    assert [entry["correct"] for entry in state["rounds"]] == [True, False, True]
+    outcome = [m["content"] for m in model.requests[4] if m["role"] == "user"][-1]
+    assert "failed after 1 submissions" in outcome and "## Failed submission 1" in outcome
+    assert "outputs[3] differs" in outcome
+
+
+def strategy(name, entry, round_number):
+    return {"name": name, "profiling_signature": "sectors per request above 4", "fix": "contiguous lanes",
+            "why_it_helps": "fewer sectors per load", "catalog_entry": entry, "introduced_in_round": round_number}
+
+
+def test_after_the_last_round_the_persistent_finder_lists_the_fastest_kernels_strategies(experiment, monkeypatch):
+    from test_loop import kernel
+    _, _, path, _ = experiment
+    report = {"strategies": [strategy("Contiguous loads", "Uncoalesced access", 1),
+                             strategy("One block per SM", "new", 2)]}
+    actions = [plan(0, "Make the loads contiguous.", "note = 'kept'"), "Done.", write(kernel(0.5)), "Done.",
+               plan(1, "Balance the grid."), "Done.", write(kernel(0.25)), "Done.",
+               # The report session: the same conversation and variables, one more question.
+               answer({"strategies": [strategy("Too late", "new", 3)]}), "Done.",   # rejected: no such round
+               cell(f"print(note)\nimport json\njson.dump({report!r}, open('answer.json', 'w'))"), "Done."]
+    state, model = run(experiment, monkeypatch, actions, limits={"max_rounds": 2},
+                       rlm={**PERSISTENT, "report_strategies": True})
+    assert state["status"] == "complete", state.get("reason")
+    saved = json.loads((path / "learned_strategies.json").read_text())
+    assert saved["written_by"] == "finder" and saved["fastest_round"]["round"] == 2
+    assert [(item["name"], item["in_catalog"]) for item in saved["strategies"]] == [
+        ("Contiguous loads", True), ("One block per SM", False)]
+    assert saved["strategies"][0]["introduced_round_result"]["speedup_vs_baseline"] == pytest.approx(4.0)
+    text = (path / "learned_strategies.md").read_text()
+    assert "## 2. One block per SM (new, not in the catalog)" in text and "catalog: Uncoalesced access" in text
+    last = model.requests[-1]
+    users = [m["content"] for m in last if m["role"] == "user"]
+    assert "Plan this round" in users[0]                                   # the run's conversation is continued
+    assert any("The fastest correct kernel is round 2" in text for text in users)
+    assert any("is not a correct optimization round" in text for text in users)
+    assert any("kept" in output for output in tool_outputs(last))           # and so are its variables
+
+
+def test_strategies_can_be_written_for_a_finished_single_agent_run(experiment, monkeypatch):
+    from test_loop import kernel
+    _, _, path, _ = experiment
+    state, _ = run_single(experiment, monkeypatch, [submit(kernel(0.5)), answer({"summary": "done"}), "Done."],
+                          limits={"max_rounds": 1})
+    assert state["status"] == "complete", state.get("reason")
+    model = ScriptedModel([answer({"strategies": [strategy("Contiguous loads", "Uncoalesced access", 1)]}), "Done."])
+    monkeypatch.setattr(loop, "create_model", lambda _: model)
+    saved = json.loads(loop.strategies(path).read_text())
+    assert saved["written_by"] == "single_agent" and len(saved["strategies"]) == 1
+    assert "# Starting kernel: round 0" in model.requests[0][1]["content"]
+
+
+def test_persistent_finder_may_name_a_strategy_that_is_not_in_the_catalog(experiment, monkeypatch):
+    from test_loop import kernel
+    _, _, path, _ = experiment
+    value = {"base_round": 0, "strategies": ["Shared load volume", "Uncoalesced access"], "instructions": "Reuse it."}
+    actions = [cell(f"import json\njson.dump({value!r}, open('answer.json', 'w'))"), "Done.", write(kernel(0.5)), "Done."]
+    state, model = run(experiment, monkeypatch, actions, rlm=PERSISTENT)
+    assert state["status"] == "complete", state.get("reason")
+    assert state["rounds"][1]["strategies"] == ["Shared load volume", "Uncoalesced access"]
+    assert (path / "rounds/round_01_shared-load-volume+uncoalesced-access").is_dir()
+    assert "Shared load volume, Uncoalesced access" in model.requests[2][1]["content"]
+    assert "not limited to the catalog" in model.requests[0][0]["content"]

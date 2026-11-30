@@ -1,0 +1,1 @@
+First optimized kernel: 128x128x32 block tile, 8 warps in 2x4 (warp tile 64x32), mma.m16n8k16 + ldmatrix from padded shared memory, 5-stage cp.async pipeline with wait_group(3), and split-K=2 with FP32 atomicAdd into a pre-zeroed C. Expect a large gain over the 4% baseline.
