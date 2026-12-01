@@ -1,0 +1,1 @@
+Isolated the only change shared by the two broken variants: the per-chunk page-index cache is now uint16 instead of uint32, which drops shared memory from 12.9 KB to 12.4 KB and restores 8 blocks/SM (64 warps, round 0's occupancy). Everything else is exactly round 7's kernel.

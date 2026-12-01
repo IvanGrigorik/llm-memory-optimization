@@ -1,0 +1,9 @@
+Wrote `answer.json` with the new kernel.
+
+What changed in round 10's file:
+- **Per-warp plan, no shared publish, no pre-prologue barrier**: every warp computes `plan_chunk_size` and the base/`n_b` walk itself and keeps `batch_idx / chunk_start / chunk_size / n_b` in registers; the shared `s_chunk` publish and its `__syncthreads()` are gone, and the uniform `if (bx >= base) return;` still sits before the prologue. The plan loop uses `lane = tid & 31` (blockDim.x is 16, so `threadIdx.x` is not the lane) and sums in exactly the order `plan_count_chunks` does, so all warps and the merge kernel agree bit for bit (verified by simulation for the timed and all correctness shapes).
+- **2-stage cp.async pipeline** (was 3): prologue = 4 groups, both waits `wait_group<3>`.
+- **uint32 KV offsets** (`kv_offset_smem` 512 B, register `kv_offset` uint32, cast to `size_t` at the pointer add), plan bytes removed from smem: dynamic smem 13316 → 8704 B for GQA-8, so occupancy gives 10 blocks/SM → `max_chunks` 159, grid 159×8 = 1272; GROUP_SIZE==1 still fits (34 KB).
+- Merge kernel untouched apart from taking C as an argument (V by group-local head, S by global head); no atomics, no fences, two launches, cached occupancy kept.
+
+Note: I kept the loop's `pages_b` as a direct `ceil_div` of the same `len_b` read rather than an extra `__ldg` in `plan_pages`, purely to save one load per iteration — numerically identical.

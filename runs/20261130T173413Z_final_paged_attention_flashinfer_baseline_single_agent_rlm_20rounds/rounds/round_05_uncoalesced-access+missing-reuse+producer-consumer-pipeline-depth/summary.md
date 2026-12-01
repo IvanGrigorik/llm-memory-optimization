@@ -1,0 +1,1 @@
+Pure block-scheduling change for DRAM row locality: grid is now (kv_head, chunk, sequence) so the 8 KV-head blocks that share a chunk are adjacent in launch order and concurrently read one contiguous 16 KB region, instead of 64 concurrent blocks streaming scattered 256 B slices of 64 different sequences. Same kernel body, same occupancy.

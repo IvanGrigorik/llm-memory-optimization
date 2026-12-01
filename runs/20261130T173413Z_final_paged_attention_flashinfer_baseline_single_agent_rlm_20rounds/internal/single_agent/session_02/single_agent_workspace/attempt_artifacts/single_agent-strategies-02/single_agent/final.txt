@@ -1,0 +1,14 @@
+I read round 20's kernel and wrote `answer.json` with the 10 strategies its code actually uses, most important first:
+
+1. **Ring-buffered cp.async pipeline, one barrier per stage** (r2, Producer-consumer conflicts) — `NB = STAGES+1` buffers with K/V separate, one `cpa_wait` + one `__syncthreads` per 8-token stage.
+2. **Refill hoisted above the compute** (r20, new) — the ring-slot copy is issued right after the barrier, so it overlaps all of QK+PV.
+3. **128-thread blocks, 8-token stages, 9 blocks/SM** (r15, Exposed load latency) — `BDZ = 8/GROUP`, `STAGES=1`, 8.5 KB shared.
+4. **Device-side work plan, no host sync** (r1, new) — no per-call D2H copy or stream synchronize.
+5. **Per-chunk block-table cache in shared memory** (r4, Missing reuse) — `pgsm`, one coalesced read per chunk.
+6. **Pre-scaled page offsets, 32-bit address math** (r14, new) — the 64-bit multiply is gone from every copy.
+7. **256B L2 fetch hint** (r13, new) — `cp.async...L2::256B`.
+8. **Split-KV chunks merged by a second kernel** (r1, Global atomics/cross-block exchange) — 4096 blocks of 2048 tokens, then `merge_kernel`.
+9. **Direct final store for whole-sequence blocks** (r6, Unfused kernels) — `whole`/`FINAL` path skips the partial buffer.
+10. **All traffic in 16-byte units** (r1, Unvectorized loads) — `int4` for q, K, V and two `float4` output stores.
+
+Each entry's `profiling_signature` cites numbers I measured in this run's profiles (round 0's barrier-stall sampling, the 2.32M extra L1 sectors in round 3, 877.1 vs 880.5 GB/s and 96.59% vs 96.93% DRAM busy, 560M vs 527M instructions, and the 7.67 → 4.59 MB write drop). Ideas that were tried and dropped (persistent grids, one-wave grids, 256-thread blocks, 3-stage pipelines, two KV heads per block, nch=2) are excluded.

@@ -1,0 +1,24 @@
+## The measurement that motivates this round
+Every round reads the same irreducible 2.2327 GB at 95-97% of sustained DRAM peak, so the differences between rounds come from how much read demand is *outstanding* per SM. Round 4 and round 7 have the same body and differ only in blocks/SM: r4 = 9 blocks/SM x 2 cp.async stages = 18 in-flight stage-slots (72 KB per SM) and its kernel was 2.5456 ms; r7 = 8 blocks/SM x 2 = 16 slots (64 KB) and its kernel was 2.5666 ms. More outstanding reads won, by ~0.8%. Round 0 (8 blocks/SM, 16 slots) is 2.5323, r4 (18 slots) is 2.5456 — the trend is noisy but it always points the same way, and nobody has ever tried raising the pipeline depth while keeping round 4's grid plumbing. With `NUM_STAGES_SMEM = 3` the shared-memory limit becomes `102400 / (2*3*8*128*2 + 1024) = 7` blocks/SM, i.e. **7 x 3 = 21 slots = 84 KB per SM (+17% over round 4)**, still 2 waves' worth of blocks more than enough to fill the GPU (7 x 142 = 994 blocks vs 159 chunks x 8 = 1272 items).
+
+## Change 1 (primary): deepen the cp.async pipeline to 3 stages
+In the base round's file, `BatchDecodeKernelConfig`: `NUM_STAGES_SMEM = 2` -> `3`. That is the only edit needed in the config; every dependent expression is already parametric, and you must verify each of these still holds rather than editing them:
+- `smem_kv_region = max(2*num_stages_smem*tile_size_per_bdx*bdy*bdz*head_dim*sizeof(DTypeKV), bdz*bdy*head_dim*sizeof(float))` -> 12288 B, plus `smem_extra` 1024 B, plus the 16 B scalar slot: `smem_size` 13312 B, so 7 blocks/SM.
+- The prologue issues `num_stages_smem` K groups and `num_stages_smem` V groups (6 groups), and both `cp_async::wait_group<2 * num_stages_smem - 1>()` calls become `wait_group<5>` automatically because they are written as `2 * num_stages_smem - 1`. Do not hard-code 3 anywhere.
+- The page-offset circular buffer still works: the prologue computes the offsets of iterations 0..bdx-1 = tokens 0..127 (>= 3 stages x 8 = 24 tokens, so it covers the prefetch), and the in-loop refresh at `(iter + num_stages_smem) % bdx == 0` recomputes the whole 16-iteration window before it is consumed. `static_assert(num_stages_smem <= bdx)` stays valid (3 <= 16).
+- `max_chunks = max_blocks / num_kv_heads` recomputed from the new occupancy: `max_blocks = 7*142 = 994`, `max_chunks = 124` for kv_heads 8, grid `dim3(124, 8)` = 992 blocks = exactly 7 per SM. Keep round 4's cached `cudaOccupancyMaxActiveBlocksPerMultiprocessor` (do NOT clamp to 8, do NOT add `__launch_bounds__`; the occupancy API now returns 7 because of shared memory, and registers stay the compiler's 55).
+
+Nothing else changes: per-block warp plan helpers, balanced `sp = j*pages_b/n_b` split, `bdx=16`, `bdy=GROUP_SIZE`, `bdz`, `tile_size_per_bdx`, `PrefetchMode::kPrefetch`, `compute_qk`, `update_local_state`, `sync_state`, partial stores, `launch_paged_attention` signature, literal kernel name.
+
+## Change 2 (secondary, cheap): stop over-provisioning the merge kernel
+The merge kernel runs one task per block and, for the timed case, a task has only `n_index_sets = n_b ~ 2-3` partials (159 chunks over 64 sequences), yet it issues `num_smem_stages = 4` cp.async groups and a 4-deep circular buffer. Set the merge's `num_smem_stages = 2` (its `wait_group<num_smem_stages-1>` and `iter % num_smem_stages` expressions are already parametric) and leave the rest of the merge kernel alone. Do not restructure it further this round.
+
+## What to report
+- `launch__grid_size == 992`, `launch__blocks_per_sm == 7`, `launch__registers_per_thread <= 64`, `Occupancy: Block Limit Shared Mem == 7`, `Local Memory Spilling Requests == 0`.
+- `dram__bytes_read.sum == 2.2327 GB` (must not grow: if it grows, the chunk split or the offset circular buffer is broken), `dram__cycles_active.avg.pct_of_peak_sustained_elapsed >= 96.5%`, and `paged_attention_kernel` `Duration` vs round 4's 2.5456 ms and round 0's 2.5323 ms.
+
+## Pitfalls
+- If the kernel gets slower, try `NUM_STAGES_SMEM = 4` (smem 17408 B -> 5 blocks/SM -> 20 slots, worse on paper) only as a last resort; prefer reporting the 3-stage number.
+- Do not change `bdy`/`bdx`/`bdz`, the chunk size floor, or the math: rounds 2 and 5 show that touching the block shape or adding `__launch_bounds__` costs 1% or more.
+- Keep the uniform `if (bx >= n_chunks) return;` after the shared publish and its barrier; do not reintroduce global plan state (round 3's racecheck failure) or a plan kernel.
+- With 124 chunks and 64 sequences the plan puts ~2 chunks per sequence, so `n_b` can be 1 or 2 for short sequences: the merge kernel's `num_index_sets == 1` fast path must stay.

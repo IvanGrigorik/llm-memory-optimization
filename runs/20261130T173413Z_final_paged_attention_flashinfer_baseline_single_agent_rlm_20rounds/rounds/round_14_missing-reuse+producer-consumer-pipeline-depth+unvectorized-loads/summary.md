@@ -1,0 +1,1 @@
+Removed the 64-bit address multiply from the per-copy hot path: the shared page-index cache now stores the pre-scaled page offset (pg * page_stride), computed once per page when the table is filled, so each of the 4 cp.async copies per stage needs only 32-bit adds (table + slot*token_stride + lane). Keeps round 13's 256B L2 fetch hint, 8 blocks/SM and one barrier per stage.

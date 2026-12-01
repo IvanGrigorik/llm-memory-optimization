@@ -1,0 +1,7 @@
+Repaired and written to `answer.json`.
+
+**Root cause:** the four failing cases are precisely the ones with `num_kv_heads < 8`. My loader used 128 threads per token (8 kv-head slots × 16 lanes), so with fewer KV heads the extra threads had shared-memory destinations *past* the narrower token row. The `kFillZero` V load writes 16 B of zeros even when its predicate is false, so those threads silently zeroed the following tokens' V (K was safe because `kNoFill` writes nothing when masked out). The kv=8 timed case had no such threads, which is why it passed.
+
+**Fix:** threads with `l_kv >= num_kv_heads` now issue no `cp.async` at all; the `commit_group` stays outside the guard so every thread still commits exactly one group per stage (required for the uniform `wait_group<3>`).
+
+Everything else is unchanged: one work item = (sequence, token chunk) owning all KV heads (each K/V row fetched once, ~8× less DRAM traffic), `blockDim=(16,32)=512`, 1 block/SM, persistent atomic queue, 5-stage `cp.async` pipeline of 4 tokens over 80 KB smem in `[token][kv][128]` layout, `wait_group<3>` with two barriers per stage, per-thread online softmax, `PA_ITEMS_TARGET=6` plan with one item per chunk; merge kernel, params and `launch_paged_attention` untouched.

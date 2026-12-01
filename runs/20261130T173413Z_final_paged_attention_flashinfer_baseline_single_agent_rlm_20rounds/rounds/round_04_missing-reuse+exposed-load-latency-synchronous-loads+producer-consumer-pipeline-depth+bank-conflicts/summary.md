@@ -1,0 +1,1 @@
+Fixed the shared-memory layout (the new page-index cache had been placed inside the K ring buffer); page indices now live after the K/V region while the epilogue scratch still aliases the dead K/V buffer. Everything else as before: per-chunk block-table read, 16-token cp.async stages, STAGES=2 with 3 ring buffers, 25.2 KB shared, 4 blocks/SM.

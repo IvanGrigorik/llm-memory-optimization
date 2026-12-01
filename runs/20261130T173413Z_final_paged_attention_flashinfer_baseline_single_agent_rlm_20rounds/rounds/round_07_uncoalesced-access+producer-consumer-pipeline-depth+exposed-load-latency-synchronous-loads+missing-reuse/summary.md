@@ -1,0 +1,1 @@
+Matched round 0's block shape, which achieves the highest measured DRAM rate (882.7 GB/s): 128-thread blocks (BDZ = 8/GROUP, so one warp per 8-token stage), 7 blocks/SM, and no intra-block tz reduction at all. Keeps my 1-barrier-per-stage ring-buffer pipeline, the shared per-chunk page-index cache, the device-side plan, and 8 chunks per sequence so blocks stay balanced.

@@ -1,0 +1,1 @@
+Single change on top of round 11: the cp.async L2 prefetch hint is widened from 128B to 256B. Every block streams contiguous 2 KB per 8-token stage and consecutive stages are contiguous within a page, so a 256B L2 fetch granularity gives longer DRAM bursts and fewer partially used sectors at the page boundaries where the stream jumps.

@@ -1,0 +1,9 @@
+Wrote `answer.json` with the rewritten kernel and summary.
+
+**What changed in round 3's kernel**
+- **Deleted** `paged_attention_plan_kernel`, the int scratch buffer (`PagedAttentionWorkspace` int part / `int_d` pointers), the `dense_indptr` array, `chunk_seq/chunk_start/chunk_end`, `n_chunks_ptr`, and the extra `cudaMalloc`. The host path is now exactly **two launches** per call.
+- **Added** three warp-synchronous `__device__` helpers (`plan_pages`, `plan_count_chunks`, `plan_chunk_size`) that reproduce round 3's plan integer-for-integer (same floor 8, same binary search, same clamp, same balanced `sp/ep` split) using only `__shfl_xor_sync` — no shared scratch and no barrier, so every warp/block derives identical values and the main and merge kernels cannot disagree.
+- **Main kernel**: warp 0 runs the plan and thread 0 publishes only its own 4 scalars (`batch_idx, chunk_start, chunk_size, n_chunks`) into 16 B of shared memory; `if (bx >= n_chunks) return;` stays after that single `__syncthreads()` and is block-uniform. `smem_size` grew 9232 → 9248 B (still 8 blocks/SM, 61 regs expected). The dense block-table row offset `b * max_pages_per_seq` replaces the removed `indptr` array.
+- **Merge kernel**: same helpers, `s_base[batch+1]` materialized in its dynamic smem; stride/layout logic untouched.
+
+Deviation from Finder: the plan is warp-local rather than a block-wide shared reduction (a 512-thread block reduction would cost ~0.5 µs/block versus a ~60 ns warp plan); the barrier is kept only to publish the 4 scalars. Everything else in the hot loop is round 3's body verbatim.

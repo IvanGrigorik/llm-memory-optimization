@@ -1,0 +1,7 @@
+Fixed and written to `answer.json`.
+
+**Root cause:** the merge kernel's partial-lse addressing was stale. Partials moved to a per-work-item layout (`item = chunk*num_kv_heads + kv_head`) when I added the work queue, but `S[...]` was still indexed as `indptr[pos]*num_heads + head_idx` — a chunk-only stride. Those agree only when `num_kv_heads == 1`, which is exactly why the MQA case passed while the 8-KV-head, 2-KV-head and canonical cases failed (and why the 65536-token single-sequence case had the fewest errors: one chunk, so only the kv-head offset was wrong).
+
+**Repair:** `Sbase = S + (indptr[pos]*num_kv + head_idx/group)*num_heads + head_idx`, with per-chunk stride `s_item_stride = num_kv*num_heads` (`num_kv = num_heads/group`, since `num_kv_heads` isn't a kernel parameter). Applied in both the `num_index_sets == 1` fast path and the pipelined `s_smem` fill. V addressing was already correct (`num_kv*group*head_dim == num_heads*head_dim`) and is unchanged.
+
+All the round's strategy work is kept: device-side plan kernel with a zeroed work counter, no host sync or H2D plan, persistent 1-D work-stealing main kernel, unchanged math and cp.async pipeline.

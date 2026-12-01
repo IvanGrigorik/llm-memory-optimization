@@ -1,0 +1,1 @@
+Fixed the cp.async group accounting (one commit group per 16-token stage, so wait_group(STAGES-1)); STAGES=2 with 3 ring buffers and epilogue scratch reusing the dead K/V buffer gives 24.7 KB shared per 256-thread block = 4 blocks/SM (66% occupancy, same as the baseline).

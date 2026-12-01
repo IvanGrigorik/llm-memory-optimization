@@ -1,0 +1,1 @@
+Fixed the 4-byte alignment of the shared (m,d) array that follows the uint16 page-index table. Design unchanged: equal token split per sequence, 128-thread blocks with one warp per 8-token stage, 8 blocks/SM, 3-buffer cp.async ring with a single barrier per stage.

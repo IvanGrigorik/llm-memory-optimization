@@ -1,0 +1,5 @@
+Round 10's file with the plan moved into every warp's registers and the pipeline set to 2 stages.
+
+Changes: (1) NUM_STAGES_SMEM 3 -> 2 (prologue = 4 cp.async groups, both waits become wait_group<3>).
+(2) Deleted the shared plan publish and the __syncthreads() that preceded the prologue: every warp now runs plan_chunk_size + the base/n_b walk itself and keeps batch_idx, chunk_start, chunk_size, n_b in registers; the uniform `if (bx >= base) return;` stays before the prologue. The plan loop uses `lane = tid & 31` (bdx=16, so threadIdx.x is not the lane) so all warps and the merge kernel agree; the loop is byte-identical to plan_count_chunks' summation order, and offline simulation confirmed coverage/exactness for the timed and all correctness shapes.
+(3) kv_offset_smem and the register kv_offset array are uint32_t (cast to size_t at the pointer add). smem 13316 -> 8704 B (GQA8), so occupancy gives 10 blocks/SM, max_chunks 159, grid 159x8 = 1272; GROUP_SIZE==1 still fits (34 KB). Merge kernel unchanged except it computes C once; V by group-local head, S by global head.

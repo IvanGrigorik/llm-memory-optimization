@@ -1,0 +1,1028 @@
+--- a/kernel.cuh
++++ b/kernel.cuh
+@@ -3,19 +3,35 @@
+ //
+ // Source: https://github.com/flashinfer-ai/flashinfer (Apache-2.0, Copyright (c) 2023 by FlashInfer team),
+ // commit c15d50bcb39317db9d71ad658131693b67b24183. Extracted from include/flashinfer/attention/decode.cuh
+-// (BatchDecodeWithPagedKVCache*), cascade.cuh (VariableLengthMergeStates), scheduler.cuh (decode plan),
++// (BatchDecodeWithPagedKVCache*), cascade.cuh (VariableLengthMergeStates), scheduler.cuh (decode plan,
++// now a device kernel),
+ // state.cuh, page.cuh, cp_async.cuh, math.cuh, vec_dtypes.cuh, fastdiv.cuh and utils.cuh.
+ // Lines marked [GLUE] differ from upstream because of the driver's interface; see NOTES.md.
+ //
+-// How it works:
+-//  * Host plan (every launch): sequences are cut into chunks of kv_chunk_size tokens so that the grid
+-//    (chunks x KV heads) fills the GPU; each chunk becomes one "work item" (request_indices/kv_tile_indices).
+-//  * paged_attention_kernel: one thread block per (work item, KV head). blockDim = (bdx, bdy, bdz):
++// How it works (this round = round 18 with the grid order flipped to batch-fastest: blockIdx.x is the
++// sequence, blockIdx.y the KV head, blockIdx.z the chunk. One sequence's chunks therefore land far
++// apart in the launch order and spread over widely separated SMs, which evens out the static per-SM
++// token load; nothing else changes - same block count, same memory access pattern inside a block.
++// Round 18 = round 16 with the shared page-offset table deleted: every thread
++// computes its own KV offsets in registers, so the 512 B table, its prologue fill, the
++// every-16-iterations refresh branch and 72 M shared-load wavefronts are gone. Round 16 = round 14 +
++// L2 cache policies, the KV cp.async stream tagged evict_first and the per-chunk partial stores
++// evict_last so the merge kernel reads its partials from L2):
++//  * chunking: every sequence is cut into fixed kPA_CHUNK_TOKENS = 4096-token chunks (256 pages), so
++//    a block derives its own (sequence, chunk, KV head) from blockIdx in a few instructions: one
++//    seq_lens load, no binary search, no shared publish, no barrier before the cp.async prologue.
++//    Blocks whose chunk starts past the sequence's length exit immediately (uniform per block).
++//  * paged_attention_kernel: grid (batch_size, num_kv_heads, chunks_per_seq), one block per
++//    (sequence, KV head, chunk); 2 cp.async stages and register page offsets keep smem at 8192 B so
++//    10 blocks fit per SM and the timed case's 4096 blocks (2384 useful) form 1.68 waves.
++//    blockDim = (bdx, bdy, bdz):
+ //    bdx = 16 threads x 8 FP16 values cover head_dim 128, bdy = query heads sharing the KV head,
+ //    bdz = independent token slabs. K and V rows go global -> shared memory with cp.async (2-stage
+ //    pipeline), then q.K by warp shuffle and an online-softmax state (o, m, d) per thread.
+-//  * If any sequence was split, the partial states (tmp_v, tmp_s = log2-sum-exp) are merged per
+-//    (sequence, query head) by PersistentVariableLengthMergeStatesKernel.
++//  * The partial states (tmp_v, tmp_s = log2-sum-exp), one per (batch, chunk, KV head) item, are
++//    always merged per (sequence, query head) by a register-only merge kernel (no shared memory, no
++//    barrier, no cp.async, and no plan either: n_b = ceil_div(len, kPA_CHUNK_TOKENS)). A sequence
++//    that owns a single chunk skips the round trip entirely and the main kernel writes its output.
+ #pragma once
+ #include <cooperative_groups.h>
+ #include <cuda_fp16.h>
+@@ -33,7 +49,6 @@
+ 
+ constexpr int PA_PAGE_SIZE = 16;  // tokens per KV page
+ constexpr int PA_HEAD_DIM = 128;
+-
+ #define FLASHINFER_INLINE inline __attribute__((always_inline)) __device__
+ 
+ #define FLASHINFER_CUDA_CALL(func, ...) \
+@@ -91,8 +106,13 @@
+   if constexpr (fill_mode == SharedMemFillMode::kFillZero) {
+     int src_in_bytes = predicate ? 16 : 0;
+     if constexpr (prefetch_mode == PrefetchMode::kPrefetch) {
+-      asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], %2, %3;\n" ::"r"(smem_int_ptr),
+-                   "l"(gmem_ptr), "n"(16), "r"(src_in_bytes));
++      asm volatile(
++          "{\n"
++          " .reg .b64 pa_pol;\n"
++          " createpolicy.fractional.L2::evict_first.b64 pa_pol, 0f3F800000;\n"
++          " cp.async.cg.shared.global.L2::cache_hint [%0], [%1], %2, %3, pa_pol;\n"
++          "}\n" ::"r"(smem_int_ptr),
++          "l"(gmem_ptr), "n"(16), "r"(src_in_bytes));
+     } else {
+       asm volatile("cp.async.cg.shared.global [%0], [%1], %2, %3;\n" ::"r"(smem_int_ptr),
+                    "l"(gmem_ptr), "n"(16), "r"(src_in_bytes));
+@@ -102,8 +122,10 @@
+       asm volatile(
+           "{\n"
+           " .reg .pred p;\n"
++          " .reg .b64 pa_pol;\n"
+           " setp.ne.b32 p, %0, 0;\n"
+-          " @p cp.async.cg.shared.global.L2::128B [%1], [%2], %3;\n"
++          " createpolicy.fractional.L2::evict_first.b64 pa_pol, 0f3F800000;\n"
++          " @p cp.async.cg.shared.global.L2::cache_hint [%1], [%2], %3, pa_pol;\n"
+           "}\n" ::"r"((int)predicate),
+           "r"(smem_int_ptr), "l"(gmem_ptr), "n"(16));
+     } else {
+@@ -173,6 +195,32 @@
+ }
+ 
+ }  // namespace math
++
++// [GLUE] Round 16: partial-state stores with an evict_last L2 policy, so the ~4.5 MB that the merge
++// kernel reads back immediately after the main kernel stays in L2 instead of being flushed by the
++// 2.2 GB KV stream. Values and addresses are identical to st.o.cast_store / lse[...] = ...; the
++// policy is created inside the asm block so it costs no register in the hot loop.
++__device__ __forceinline__ void st_global_evict_last_v4(float* ptr, const float4& v) {
++  asm volatile(
++      "{\n"
++      " .reg .b64 pa_pol;\n"
++      " createpolicy.fractional.L2::evict_last.b64 pa_pol, 0f3F800000;\n"
++      " st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, pa_pol;\n"
++      "}\n" ::"l"(ptr),
++      "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
++      : "memory");
++}
++
++__device__ __forceinline__ void st_global_evict_last_f32(float* ptr, float v) {
++  asm volatile(
++      "{\n"
++      " .reg .b64 pa_pol;\n"
++      " createpolicy.fractional.L2::evict_last.b64 pa_pol, 0f3F800000;\n"
++      " st.global.L2::cache_hint.f32 [%0], %1, pa_pol;\n"
++      "}\n" ::"l"(ptr),
++      "f"(v)
++      : "memory");
++}
+ 
+ // ============================== vec_dtypes.cuh ==============================
+ 
+@@ -464,7 +512,7 @@
+   // page) is used directly as the page index array (upstream: compact CSR array of page ids).
+   IdType* indices;
+   // [batch_size + 1] The page indptr array.
+-  // [GLUE] For the dense table: indptr[b] = b * max_pages_per_seq (upstream: CSR offsets).
++  // [GLUE] Unused (nullptr) for the dense driver table: the row stride is params.max_pages_per_seq.
+   IdType* indptr;
+   // [GLUE] [batch_size] The driver's seq_lens (upstream: last_page_len, the fill of the last page).
+   IdType* kv_len;
+@@ -544,6 +592,7 @@
+   DTypeQ* q;
+   paged_kv_t<DTypeKV, IdType> paged_kv;
+   DTypeO* o;
++  DTypeO* o_final;  // [GLUE] final output; written directly by sequences that own a single chunk
+   float* lse;
+   uint32_t padded_batch_size;
+   uint32_t num_qo_heads;
+@@ -553,14 +602,22 @@
+ 
+   IdType* request_indices;    // [padded_batch_size] sequence of each work item
+   IdType* kv_tile_indices;    // [padded_batch_size] chunk index of each work item inside its sequence
+-  IdType* o_indptr;           // [batch_size + 1] work items of sequence b: o_indptr[b] .. o_indptr[b + 1]
++  IdType* o_indptr;           // [batch_size + 1] (unused: the per-block plan derives the offsets)
+   IdType* kv_chunk_size_ptr;  // [1] tokens per chunk
+   bool partition_kv;
++  // [GLUE] Round 13: no plan state at all. The work item is the grid
++  // (batch_size, num_kv_heads, chunks_per_seq); only the dense block-table row stride and the chunk
++  // count (grid.z extent) are needed.
++  uint32_t max_pages_per_seq;   // dense block-table row stride
++  // [GLUE] Round 19: grid.z extent. Needed inside the block because the launch order is now
++  // batch-fastest, so gridDim.x is the batch size and no longer equals chunks_per_seq.
++  uint32_t chunks_per_seq;
+ 
+   __device__ __host__ BatchDecodeParams()
+       : q(nullptr),
+         paged_kv(),
+         o(nullptr),
++        o_final(nullptr),
+         lse(nullptr),
+         padded_batch_size(0),
+         num_qo_heads(0),
+@@ -571,7 +628,9 @@
+         kv_tile_indices(nullptr),
+         o_indptr(nullptr),
+         kv_chunk_size_ptr(nullptr),
+-        partition_kv(false) {}
++        partition_kv(false),
++        max_pages_per_seq(0),
++        chunks_per_seq(0) {}
+ 
+   __host__ __device__ __forceinline__ int32_t get_qo_len(int32_t batch_idx) const { return 1; }
+ 
+@@ -621,6 +680,24 @@
+     return output * d_rcp;
+   }
+ };
++
++// ============================== [GLUE] plan-free chunking ==============================
++
++// [GLUE] Round 13: the device-side decode plan is gone. Every sequence is split into fixed
++// kPA_CHUNK_TOKENS-token chunks, so grid.x = chunks_per_seq, grid.y = num_kv_heads,
++// grid.z = batch_size already identifies the work item and both kernels derive everything they need
++// from blockIdx + seq_lens. Deleting the plan removes a 9-step binary search over all sequences
++// (each step a 64-iteration loop with a 5-shuffle reduction) plus a shared publish and a barrier
++// from the prologue of every block.
++constexpr uint32_t kPA_CHUNK_TOKENS = 4096;
++constexpr uint32_t kPA_CHUNK_PAGES = kPA_CHUNK_TOKENS / (uint32_t)PA_PAGE_SIZE;  // 256 pages
++
++// chunks of one sequence; also grid.x. max(1, .) so a shape with tiny max_pages_per_seq still
++// launches one chunk column.
++__forceinline__ __device__ __host__ constexpr uint32_t pa_chunks_per_seq(
++    uint32_t max_pages_per_seq) noexcept {
++  return constexpr_max(ceil_div(max_pages_per_seq, kPA_CHUNK_PAGES), 1U);
++}
+ 
+ // ============================== cascade.cuh (merge partial states) ==============================
+ 
+@@ -646,134 +723,102 @@
+   }
+ }
+ 
+-template <uint32_t vec_size, uint32_t bdx, uint32_t bdy, uint32_t num_smem_stages, typename DTypeIn,
+-          typename DTypeO, typename IdType>
+-__global__ void PersistentVariableLengthMergeStatesKernel(
+-    DTypeIn* __restrict__ V, float* __restrict__ S, IdType* indptr, DTypeO* __restrict__ v_merged,
+-    float* __restrict__ s_merged, uint32_t max_seq_len, uint32_t* __restrict__ seq_len_ptr,
+-    uint32_t num_heads) {
+-  uint32_t tx = threadIdx.x, ty = threadIdx.y;
+-  uint32_t cta_id = blockIdx.x;
+-  uint32_t num_ctas = gridDim.x;
+-  const uint32_t seq_len = seq_len_ptr ? *seq_len_ptr : max_seq_len;
+-  uint32_t num_iters = ceil_div(seq_len * num_heads, num_ctas);
+-  constexpr uint32_t vec_bits = sizeof(DTypeIn) * vec_size * 8;
+-  constexpr uint32_t head_dim = vec_size * bdx;
+-  extern __shared__ uint8_t smem[];
+-  DTypeIn* v_smem = (DTypeIn*)smem;
+-  float* s_smem = (float*)(smem + num_smem_stages * bdy * head_dim * sizeof(DTypeIn));
+-
+-#pragma unroll 1
+-  for (uint32_t i = cta_id; i < seq_len * num_heads; i += num_ctas) {
+-    // NOTE (Yilong): necessary to prevent hazard on smaller `num_index_sets`
+-    __syncthreads();
+-
+-    uint32_t pos = i / num_heads;
+-    uint32_t head_idx = i % num_heads;
+-    state_t<vec_size> st;
+-    const uint32_t num_index_sets = indptr[pos + 1] - indptr[pos];
+-
+-    if (num_index_sets == 0) {
+-      vec_t<DTypeO, vec_size> v;
+-      v.fill(DTypeO(0.f));
+-      v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+-      if (tx == 0 && ty == 0 && s_merged != nullptr) {
+-        s_merged[pos * num_heads + head_idx] = -math::inf;
+-      }
++// [GLUE] Round 13: register-only merge of the per-chunk partial states, with no plan. One block per
++// (sequence, kv head); warp w owns query head h = kv_head * GROUP_SIZE + w, lane l owns dims
++// 4l..4l+3. No shared memory, no barrier, no cp.async. `__ldcg` is required because the partials
++// were just written by other SMs and L1 is not coherent. Partials are indexed per work item
++// (batch, chunk, kv head) = (pos * chunks_per_seq + chunk) * num_kv_heads + kv, so one chunk step
++// advances the item index by num_kv_heads.
++template <uint32_t GROUP_SIZE, typename DTypeIn, typename DTypeO, typename IdType>
++__global__ void paged_attention_merge_kernel(DTypeIn* __restrict__ V, float* __restrict__ S,
++                                            DTypeO* __restrict__ v_merged,
++                                            float* __restrict__ s_merged, uint32_t num_qo_heads,
++                                            uint32_t num_kv_heads, uint32_t batch_size,
++                                            const int32_t* __restrict__ seq_lens,
++                                            uint32_t chunks_per_seq) {
++  constexpr uint32_t nwarps = GROUP_SIZE < 8 ? GROUP_SIZE : 8;
++  (void)batch_size;  // every block handles one (sequence, kv head) group
++  const uint32_t tid = threadIdx.x;
++  const uint32_t w = tid >> 5, lane = tid & 31;
++  if (w >= nwarps) return;
++  const uint32_t pos = blockIdx.x / num_kv_heads;
++  const uint32_t kv = blockIdx.x - pos * num_kv_heads;
++  const uint32_t len_b = (uint32_t)__ldg(seq_lens + pos);
++  const uint32_t n_b = ceil_div(len_b, kPA_CHUNK_TOKENS);
++  const uint32_t item0 = pos * chunks_per_seq * num_kv_heads + kv;
++  const uint32_t s_step = num_kv_heads * num_qo_heads;
++  const uint32_t v_step = num_kv_heads * (GROUP_SIZE * PA_HEAD_DIM / 4);  // in float4 units
++
++  for (uint32_t hh = w; hh < GROUP_SIZE; hh += nwarps) {
++    const uint32_t h = kv * GROUP_SIZE + hh;
++    float* out_row = v_merged + ((size_t)pos * num_qo_heads + h) * PA_HEAD_DIM;
++    if (n_b == 0) {  // empty sequence: zeros (and -inf lse when requested)
++      ((float4*)out_row)[lane] = make_float4(0.f, 0.f, 0.f, 0.f);
++      if (lane == 0 && s_merged != nullptr) s_merged[pos * num_qo_heads + h] = -math::inf;
+       continue;
+     }
+-
+-    if (num_index_sets == 1) {
+-      vec_t<DTypeO, vec_size> v;
+-      v.cast_load(V + (indptr[pos] * num_heads + head_idx) * head_dim + tx * vec_size);
+-      v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+-      if (tx == 0 && ty == 0 && s_merged != nullptr) {
+-        s_merged[pos * num_heads + head_idx] = S[indptr[pos] * num_heads + head_idx];
+-      }
+-      continue;
+-    }
+-
+-#pragma unroll
+-    for (uint32_t iter = 0; iter < num_smem_stages; ++iter) {
+-      cp_async::pred_load<vec_bits, PrefetchMode::kPrefetch, SharedMemFillMode::kNoFill>(
+-          v_smem + (iter * bdy + ty) * head_dim + tx * vec_size,
+-          V + ((indptr[pos] + (iter * bdy + ty)) * num_heads + head_idx) * head_dim + tx * vec_size,
+-          (iter * bdy + ty) < num_index_sets);
+-      cp_async::commit_group();
+-    }
++    if (n_b == 1) continue;  // single chunk: the main kernel wrote the final output already
++    const float4* v_ptr = (const float4*)(V + (item0 * GROUP_SIZE + hh) * PA_HEAD_DIM) + lane;
++    const float* s_ptr = S + item0 * num_qo_heads + h;
++    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
++    float m = -math::inf, d = 0.f;
+ #pragma unroll 4
+-    for (uint32_t iter = 0; iter < ceil_div(num_index_sets, bdy); ++iter) {
+-      if (iter % bdx == 0) {
+-        s_smem[ty * bdx + tx] =
+-            iter * bdy + (ty * bdx + tx) < num_index_sets
+-                ? S[(indptr[pos] + (iter * bdy + ty * bdx + tx)) * num_heads + head_idx]
+-                : 0.f;
+-        __syncthreads();
+-      }
+-      cp_async::wait_group<num_smem_stages - 1>();
+-      __syncthreads();
+-      vec_t<float, vec_size> v;
+-      v.cast_load(v_smem + ((iter % num_smem_stages) * bdy + ty) * head_dim + tx * vec_size);
+-      if (iter * bdy + ty < num_index_sets) {
+-        float s = s_smem[(iter % bdx) * bdy + ty];
+-        st.merge(v, s, 1);
+-      }
+-      __syncthreads();
+-      cp_async::pred_load<vec_bits, PrefetchMode::kPrefetch, SharedMemFillMode::kNoFill>(
+-          v_smem + ((iter % num_smem_stages) * bdy + ty) * head_dim + tx * vec_size,
+-          V +
+-              ((indptr[pos] + ((iter + num_smem_stages) * bdy + ty)) * num_heads + head_idx) *
+-                  head_dim +
+-              tx * vec_size,
+-          (iter + num_smem_stages) * bdy + ty < num_index_sets);
+-      cp_async::commit_group();
+-    }
+-    cp_async::wait_group<0>();
+-    __syncthreads();
+-
+-    st.normalize();
+-    threadblock_sync_state<bdx, bdy, vec_size>(st, v_smem, s_smem);
+-    st.normalize();
+-
+-    st.o.cast_store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+-    if (tx == 0 && ty == 0 && s_merged != nullptr) {
+-      s_merged[pos * num_heads + head_idx] = st.get_lse();
+-    }
+-  }
+-}
+-
+-template <typename DTypeIn, typename DTypeO, typename IdType>
+-cudaError_t VariableLengthMergeStates(DTypeIn* v, float* s, IdType* indptr, DTypeO* v_merged,
+-                                      float* s_merged, uint32_t max_seq_len, uint32_t* seq_len,
+-                                      uint32_t num_heads, uint32_t head_dim,
+-                                      cudaStream_t stream = nullptr) {
+-  int dev_id = 0;
+-  int num_sms = 0;
+-  int num_blocks_per_sm = 0;
+-  FLASHINFER_CUDA_CALL(cudaGetDevice(&dev_id));
+-  FLASHINFER_CUDA_CALL(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
+-
+-  constexpr uint32_t HEAD_DIM = PA_HEAD_DIM;
+-  constexpr uint32_t vec_size = std::max<size_t>(16U / sizeof(DTypeIn), HEAD_DIM / 32U);
+-  constexpr uint32_t bdx = HEAD_DIM / vec_size;
+-  constexpr uint32_t num_threads = 128;
+-  constexpr uint32_t bdy = num_threads / bdx;
+-  constexpr uint32_t num_smem_stages = 4;
+-  uint32_t smem_size =
+-      num_smem_stages * bdy * head_dim * sizeof(DTypeIn) + num_threads * sizeof(float);
+-  auto kernel = PersistentVariableLengthMergeStatesKernel<vec_size, bdx, bdy, num_smem_stages,
+-                                                          DTypeIn, DTypeO, IdType>;
+-  FLASHINFER_CUDA_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&num_blocks_per_sm, kernel,
+-                                                                     num_threads, smem_size));
+-  num_blocks_per_sm = min(num_blocks_per_sm, ceil_div(max_seq_len * num_heads, num_sms));
+-
+-  dim3 nblks(num_sms * num_blocks_per_sm);
+-  dim3 nthrs(bdx, bdy);
+-  void* args[] = {&v, &s, &indptr, &v_merged, &s_merged, &max_seq_len, &seq_len, &num_heads};
+-  FLASHINFER_CUDA_CALL(
+-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+-  FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
++    for (uint32_t c = 0; c < n_b; ++c) {
++      const float s = __ldcg(s_ptr + c * s_step);
++      const float4 v = __ldcg(v_ptr + c * v_step);
++      const float mn = fmaxf(m, s);
++      const float f1 = math::ptx_exp2(fmaxf(m - mn, -math::inf));
++      const float f2 = math::ptx_exp2(fmaxf(s - mn, -math::inf));
++      d = d * f1 + f2;
++      acc.x = acc.x * f1 + v.x * f2;
++      acc.y = acc.y * f1 + v.y * f2;
++      acc.z = acc.z * f1 + v.z * f2;
++      acc.w = acc.w * f1 + v.w * f2;
++      m = mn;
++    }
++    const float r = (d > 0.f) ? __frcp_rn(d) : 0.f;
++    ((float4*)out_row)[lane] = make_float4(acc.x * r, acc.y * r, acc.z * r, acc.w * r);
++  }
++}
++
++// [GLUE] Launch of the register-only merge: grid = batch * num_kv_heads blocks (one per (sequence,
++// kv head) group), block = 32 * min(GROUP_SIZE, 8) threads. No smem, no occupancy query, no plan.
++template <uint32_t GROUP_SIZE, typename DTypeIn, typename DTypeO, typename IdType>
++cudaError_t VariableLengthMergeStates(DTypeIn* v, float* s, DTypeO* v_merged, float* s_merged,
++                                      uint32_t num_qo_heads, uint32_t num_kv_heads,
++                                      uint32_t batch_size, const int32_t* seq_lens,
++                                      uint32_t chunks_per_seq, cudaStream_t stream = nullptr) {
++  constexpr uint32_t nwarps = GROUP_SIZE < 8 ? GROUP_SIZE : 8;
++  const uint32_t nblks = constexpr_max(batch_size * num_kv_heads, 1U);
++  paged_attention_merge_kernel<GROUP_SIZE, DTypeIn, DTypeO, IdType>
++      <<<nblks, 32 * nwarps, 0, stream>>>(v, s, v_merged, s_merged, num_qo_heads, num_kv_heads,
++                                          batch_size, seq_lens, chunks_per_seq);
+   return cudaSuccess;
++}
++
++// ============================== [GLUE] per-thread KV offset ==============================
++
++// [GLUE] Round 18: the KV offset of one smem row, computed in the consumer's own registers.
++// `abs_tok` is the token index inside the chunk (it * tokens_per_iter + row) and `tx` the thread's
++// 16-B vector index inside the row. `packed_page_iter_base` is the dense block-table index of the
++// chunk's first page (batch_idx * max_pages_per_seq * PA_PAGE_SIZE + chunk_start, page aligned), so
++// no separate batch or chunk offset is needed. Semantics are exactly
++// paged_kv_t::protective_get_kv_offset: page-bound check against the sequence's page bound and the
++// max(., 0) clamp of the driver's -1 entries; only the page divmod is replaced by a shift/mask
++// because the page size is the power-of-two PA_PAGE_SIZE.
++template <uint32_t vec_size, typename Params>
++__device__ __forceinline__ uint32_t pa_kv_offset(const Params& params,
++                                                 uint32_t packed_page_iter_base,
++                                                 uint32_t kv_head_idx, uint32_t abs_tok,
++                                                 uint32_t tx, int32_t last_indptr) {
++  static_assert((PA_PAGE_SIZE & (PA_PAGE_SIZE - 1)) == 0, "PA_PAGE_SIZE must be a power of two");
++  const uint32_t page_iter = (packed_page_iter_base + abs_tok) / (uint32_t)PA_PAGE_SIZE;
++  uint32_t page = 0;
++  if (page_iter < (uint32_t)last_indptr) {
++    page = max((uint32_t)__ldg(params.paged_kv.indices + page_iter), 0U);
++  }
++  return page * params.paged_kv.stride_page + kv_head_idx * params.paged_kv.stride_h +
++         (abs_tok & (uint32_t)(PA_PAGE_SIZE - 1)) * params.paged_kv.stride_n + tx * vec_size;
+ }
+ 
+ // ============================== decode.cuh (device code) ==============================
+@@ -890,6 +935,7 @@
+                                                              const uint32_t by = blockIdx.y,
+                                                              const uint32_t tx = threadIdx.x,
+                                                              const uint32_t ty = threadIdx.y,
++                                                             const uint32_t bz = blockIdx.z,
+                                                              const uint32_t tz = threadIdx.z) {
+   auto block = cg::this_thread_block();
+   using DTypeQ = typename Params::DTypeQ;
+@@ -900,33 +946,36 @@
+   DTypeO* o = params.o;
+   float* lse = params.lse;
+   const auto paged_kv = params.paged_kv;
+-  const uint32_t padded_batch_size = params.padded_batch_size;
+   const uint32_t num_qo_heads = params.num_qo_heads;
+-  const bool partition_kv = params.partition_kv;
+ 
+   constexpr uint32_t head_dim = bdx * vec_size;
+-  const uint32_t batch_idx = params.request_indices[bx];
+-  const uint32_t kv_tile_idx = params.kv_tile_indices[bx];
+-  const uint32_t kv_head_idx = by;
++  constexpr uint32_t smem_kv_region =
++      constexpr_max(2 * num_stages_smem * tile_size_per_bdx * bdy * bdz * head_dim * sizeof(DTypeKV),
++                    bdz * bdy * head_dim * sizeof(float));
++  const int32_t* __restrict__ seq_lens =
++      reinterpret_cast<const int32_t*>(params.paged_kv.kv_len);
++  // [GLUE] Round 19: no plan, and the grid is ordered batch-fastest (blockIdx.x = sequence,
++  // blockIdx.y = KV head, blockIdx.z = chunk) so one sequence's chunks sit far apart in the launch
++  // order and land on widely separated SMs instead of neighbouring ones, which evens out the static
++  // per-SM token load. The prologue is still one seq_lens load and two integer ops.
++  const uint32_t batch_idx = bx;    // blockIdx.x
++  const uint32_t kv_head_idx = by;  // blockIdx.y
++  const uint32_t chunk_idx = bz;    // blockIdx.z
+   const uint32_t qo_head_idx = kv_head_idx * bdy + ty;
+-  const uint32_t kv_chunk_size = *(params.kv_chunk_size_ptr);
+-  const uint32_t kv_len = paged_kv.get_length(batch_idx);
+-  const uint32_t max_chunk_size = partition_kv ? kv_chunk_size : kv_len;
+-  const uint32_t chunk_start = partition_kv ? kv_tile_idx * max_chunk_size : 0;
+-  const uint32_t chunk_end =
+-      partition_kv ? min((kv_tile_idx + 1) * max_chunk_size, kv_len) : kv_len;
+-  const uint32_t chunk_size = chunk_end - chunk_start;
++  const uint32_t len_b = (uint32_t)__ldg(seq_lens + batch_idx);
++  const uint32_t chunk_start = chunk_idx * kPA_CHUNK_TOKENS;
++  if (chunk_start >= len_b) return;  // uniform per block (blockIdx + seq_lens only)
++  const uint32_t chunk_size = min(kPA_CHUNK_TOKENS, len_b - chunk_start);
++  const uint32_t n_b = ceil_div(len_b, kPA_CHUNK_TOKENS);  // chunks of this sequence
+ 
+   AttentionVariant variant(params, batch_idx, smem);
+   DTypeKV* k_smem = (DTypeKV*)smem;
+   DTypeKV* v_smem = (DTypeKV*)(smem + num_stages_smem * tile_size_per_bdx * bdy * bdz * head_dim *
+                                           sizeof(DTypeKV));
+-  // sync_state (bdz > 1) reuses the K+V buffer as float storage for st.o; reserve
+-  // max(K+V data, st.o float) so kv_offset_smem/smem_md do not overlap st.o (see single decode).
+-  constexpr uint32_t smem_kv_region =
+-      constexpr_max(2 * num_stages_smem * tile_size_per_bdx * bdy * bdz * head_dim * sizeof(DTypeKV),
+-                    bdz * bdy * head_dim * sizeof(float));
+-  size_t* kv_offset_smem = (size_t*)(smem + smem_kv_region);
++  // sync_state (bdz > 1) reuses the K+V buffer as float storage for st.o; smem_kv_region reserves
++  // max(K+V data, st.o float) so smem_md does not overlap st.o (see single decode).
++  // Round 18: the shared page-offset table is gone (each thread keeps its own offset in a register),
++  // so only sync_state's (m, d) pairs live above the K/V region - and only when bdz > 1.
+   float* smem_md = (float*)(smem + smem_kv_region);
+ 
+   vec_t<float, vec_size> q_vec;
+@@ -937,34 +986,35 @@
+   // preload k/v tiles
+   uint32_t stage_idx = 0;
+   constexpr uint32_t vec_bits = sizeof(DTypeKV) * vec_size * 8;
+-  const IdType last_indptr = paged_kv.indptr[paged_kv.batch_size];
++  // [GLUE] dense block table: indptr[b] = b * max_pages_per_seq (no indptr array any more)
++  const IdType last_indptr = (IdType)(paged_kv.batch_size * params.max_pages_per_seq);
+ 
+   static_assert(num_stages_smem <= bdx);
+-  uint32_t packed_page_iter_base = paged_kv.indptr[batch_idx] * paged_kv.page_size + chunk_start;
+-#pragma unroll
+-  for (uint32_t j = 0; j < tile_size_per_bdx; ++j) {
+-    uint32_t q, r;
+-    paged_kv.page_size.divmod(packed_page_iter_base + ((j * bdz + tz) * bdy + ty) * bdx + tx, q, r);
+-    kv_offset_smem[((j * bdz + tz) * bdy + ty) * bdx + tx] =
+-        paged_kv.protective_get_kv_offset(q, kv_head_idx, r, 0, last_indptr);
+-  }
+-  block.sync();
+-
+-  size_t kv_offset[tile_size_per_bdx];
++  static_assert(kPA_CHUNK_TOKENS % PA_PAGE_SIZE == 0);
++  // Tokens consumed by one iteration, and the row this thread owns inside an iteration: the smem row
++  // of (tz, ty, j) is (tz * bdy + ty) * tile_size_per_bdx + j and row r of an iteration holds token
++  // it * kTokensPerIter + r (compute_qk reads every row of its slab, so row == token offset).
++  constexpr uint32_t kTokensPerIter = tile_size_per_bdx * bdy * bdz;
++  const uint32_t packed_page_iter_base =
++      batch_idx * params.max_pages_per_seq * PA_PAGE_SIZE + chunk_start;
++  const uint32_t slot_base = (tz * bdy + ty) * tile_size_per_bdx;
+ #pragma unroll
+   for (uint32_t iter = 0; iter < num_stages_smem; ++iter) {
++    uint32_t kv_offset[tile_size_per_bdx];  // 32-bit (cast to size_t at the pointer add)
++    bool kv_pred[tile_size_per_bdx];
+ #pragma unroll
+     for (uint32_t j = 0; j < tile_size_per_bdx; ++j) {
+-      kv_offset[j] =
+-          kv_offset_smem[((iter * bdz + tz) * bdy + ty) * tile_size_per_bdx + j] + tx * vec_size;
++      const uint32_t abs_tok = iter * kTokensPerIter + slot_base + j;
++      kv_pred[j] = abs_tok < chunk_size;
++      kv_offset[j] = pa_kv_offset<vec_size>(params, packed_page_iter_base, kv_head_idx, abs_tok, tx,
++                                            last_indptr);
+     }
+ #pragma unroll
+     for (uint32_t j = 0; j < tile_size_per_bdx; ++j) {
+       cp_async::pred_load<vec_bits, PrefetchMode::kPrefetch, SharedMemFillMode::kNoFill>(
+           k_smem + (((stage_idx * bdz + tz) * bdy + ty) * tile_size_per_bdx + j) * head_dim +
+               tx * vec_size,
+-          paged_kv.k_data + kv_offset[j],
+-          ((iter * bdz + tz) * bdy + ty) * tile_size_per_bdx + j < chunk_size);
++          paged_kv.k_data + (size_t)kv_offset[j], kv_pred[j]);
+     }
+     cp_async::commit_group();
+ #pragma unroll
+@@ -972,8 +1022,7 @@
+       cp_async::pred_load<vec_bits, PrefetchMode::kPrefetch, SharedMemFillMode::kFillZero>(
+           v_smem + (((stage_idx * bdz + tz) * bdy + ty) * tile_size_per_bdx + j) * head_dim +
+               tx * vec_size,
+-          paged_kv.v_data + kv_offset[j],
+-          ((iter * bdz + tz) * bdy + ty) * tile_size_per_bdx + j < chunk_size);
++          paged_kv.v_data + (size_t)kv_offset[j], kv_pred[j]);
+     }
+     cp_async::commit_group();
+     stage_idx = (stage_idx + 1) % num_stages_smem;
+@@ -982,20 +1031,9 @@
+   state_t<vec_size> st;
+   float s[bdy * tile_size_per_bdx];
+ 
++  uint32_t kv_offset[tile_size_per_bdx];  // registers: no shared table, no refresh branch
+ #pragma unroll 2
+-  for (uint32_t iter = 0; iter < ceil_div(chunk_size, tile_size_per_bdx * bdy * bdz); ++iter) {
+-    if ((iter + num_stages_smem) % bdx == 0) {
+-#pragma unroll
+-      for (uint32_t j = 0; j < tile_size_per_bdx; ++j) {
+-        uint32_t q, r;
+-        paged_kv.page_size.divmod(
+-            packed_page_iter_base + ((iter + num_stages_smem) * tile_size_per_bdx * bdy * bdz +
+-                                     ((j * bdz + tz) * bdy + ty) * bdx + tx),
+-            q, r);
+-        kv_offset_smem[((j * bdz + tz) * bdy + ty) * bdx + tx] =
+-            paged_kv.protective_get_kv_offset(q, kv_head_idx, r, 0, last_indptr);
+-      }
+-    }
++  for (uint32_t iter = 0; iter < ceil_div(chunk_size, kTokensPerIter); ++iter) {
+     // compute qk
+     cp_async::wait_group<2 * num_stages_smem - 1>();
+     block.sync();
+@@ -1007,12 +1045,15 @@
+         tz);
+     block.sync();
+ 
++    // this thread's offsets for the tile that the next iteration consumes (stage_idx already points
++    // at the stage that iteration will read, so it is overwritten here just like before)
++    bool kv_pred[tile_size_per_bdx];
+ #pragma unroll
+     for (uint32_t j = 0; j < tile_size_per_bdx; ++j) {
+-      kv_offset[j] = kv_offset_smem[((((iter + num_stages_smem) % bdx) * bdz + tz) * bdy + ty) *
+-                                        tile_size_per_bdx +
+-                                    j] +
+-                     tx * vec_size;
++      const uint32_t abs_tok = (iter + num_stages_smem) * kTokensPerIter + slot_base + j;
++      kv_pred[j] = abs_tok < chunk_size;
++      kv_offset[j] = pa_kv_offset<vec_size>(params, packed_page_iter_base, kv_head_idx, abs_tok, tx,
++                                            last_indptr);
+     }
+ 
+     // load k tiles
+@@ -1021,8 +1062,7 @@
+       cp_async::pred_load<vec_bits, PrefetchMode::kPrefetch, SharedMemFillMode::kNoFill>(
+           k_smem + (((stage_idx * bdz + tz) * bdy + ty) * tile_size_per_bdx + j) * head_dim +
+               tx * vec_size,
+-          paged_kv.k_data + kv_offset[j],
+-          (((iter + num_stages_smem) * bdz + tz) * bdy + ty) * tile_size_per_bdx + j < chunk_size);
++          paged_kv.k_data + (size_t)kv_offset[j], kv_pred[j]);
+     }
+     cp_async::commit_group();
+ 
+@@ -1039,8 +1079,7 @@
+       cp_async::pred_load<vec_bits, PrefetchMode::kPrefetch, SharedMemFillMode::kFillZero>(
+           v_smem + (((stage_idx * bdz + tz) * bdy + ty) * tile_size_per_bdx + j) * head_dim +
+               tx * vec_size,
+-          paged_kv.v_data + kv_offset[j],
+-          (((iter + num_stages_smem) * bdz + tz) * bdy + ty) * tile_size_per_bdx + j < chunk_size);
++          paged_kv.v_data + (size_t)kv_offset[j], kv_pred[j]);
+     }
+     cp_async::commit_group();
+     stage_idx = (stage_idx + 1) % num_stages_smem;
+@@ -1053,20 +1092,42 @@
+                                       tz);
+ #pragma unroll
+   for (size_t i = 0; i < vec_size; ++i) {
+-    st.o[i] = variant.OutputTransform(params, st.o[i], bx, /*qo_idx=*/0, qo_head_idx, st.m, st.d,
++    st.o[i] = variant.OutputTransform(params, st.o[i], batch_idx, /*qo_idx=*/0, qo_head_idx, st.m,
++                                      st.d,
+                                       /*scale=*/1.0f);
+   }
+ 
++  // [GLUE] Partial state of work item (batch_idx, bx, kv_head_idx) (no partition_kv branch: every
++  // launched chunk writes its own partial). When the sequence owns a single chunk this block is the
++  // only writer for its (sequence, kv head), so it skips the tmp_v/tmp_s round trip and writes the
++  // final output. n_b is read here only (never in the loop), keeping the hot loop's registers low.
+   if (tz == 0) {
+-    st.o.cast_store(o + (bx * num_qo_heads + qo_head_idx) * head_dim + tx * vec_size);
+-    // write lse
+-    if (lse != nullptr) {
+-      lse[bx * num_qo_heads + qo_head_idx] = st.get_lse();
+-    }
+-  }
+-}
+-
+-// The main kernel (upstream name: BatchDecodeWithPagedKVCacheKernel).
++    if (n_b == 1) {
++      st.o.cast_store(params.o_final + (batch_idx * num_qo_heads + qo_head_idx) * head_dim +
++                      tx * vec_size);
++    } else {
++      // tmp_v is [item][GROUP_SIZE][head_dim] (the group-local head ty is the row) and tmp_s is
++      // [item][num_qo_heads]; the merge kernel's num_qo_heads * head_dim per-chunk stride equals
++      // num_kv_heads * GROUP_SIZE * head_dim.
++      // item = (batch, chunk, kv head): same formula as before, with chunks_per_seq passed in
++      // Params now that gridDim.x is the batch size; gridDim.y is still num_kv_heads.
++      const uint32_t item =
++          (batch_idx * params.chunks_per_seq + chunk_idx) * gridDim.y + kv_head_idx;
++      float* dst = o + (item * bdy + ty) * head_dim + tx * vec_size;
++      const float4* ov = reinterpret_cast<const float4*>(st.o.ptr());
++#pragma unroll
++      for (uint32_t i = 0; i < vec_size / 4; ++i) {
++        st_global_evict_last_v4(dst + 4 * i, ov[i]);
++      }
++      if (lse != nullptr) {
++        st_global_evict_last_f32(lse + item * num_qo_heads + qo_head_idx, st.get_lse());
++      }
++    }
++  }
++}
++
++// The main kernel (upstream name: BatchDecodeWithPagedKVCacheKernel). Two launches per call: this one
++// and the merge kernel; the plan kernel of round 3 is gone.
+ template <uint32_t num_stages_smem, uint32_t tile_size_per_bdx, uint32_t vec_size, uint32_t bdx,
+           uint32_t bdy, uint32_t bdz, typename AttentionVariant, typename Params>
+ __global__ void paged_attention_kernel(const __grid_constant__ Params params) {
+@@ -1075,52 +1136,15 @@
+                                     AttentionVariant>(params, smem);
+ }
+ 
+-// ============================== scheduler.cuh (host-side decode plan) ==============================
+-
+-/*!
+- * \brief Compute the maximum number of pages per batch and the new batch size
+- *   after we partition Paged KV-Cache into multiple chunks on KV sequence length
+- *   dimension.
+- * \param max_grid_size The maximum grid size of the kernel
+- * \param gdy gridDim.y
+- * \param num_pages The number of pages per request in the batch
+- * \param min_num_pages_per_batch The pre-set lower bound of maximum number of pages per batch
+- * \return (max_num_pages_per_batch, new_batch_size) The number of pages per batch and
+- *   the new batch size after the partition.
+- */
+-template <typename IdType>
+-inline auto PartitionPagedKVCacheBinarySearchMinNumPagePerBatch(
+-    const uint32_t max_grid_size, const uint32_t gdy, const std::vector<IdType>& num_pages,
+-    const uint32_t min_num_pages_per_batch = 1) {
+-  uint32_t low = min_num_pages_per_batch, high = 0;
+-  for (const IdType& elem : num_pages) {
+-    high = max(high, elem);
+-  }
+-  uint32_t new_batch_size;
+-  while (low < high) {
+-    uint32_t mid = (low + high) / 2;
+-    new_batch_size = 0;
+-    for (const IdType& elem : num_pages) {
+-      new_batch_size += ceil_div(elem, mid);
+-    }
+-    if (new_batch_size * gdy > max_grid_size) {
+-      low = mid + 1;
+-    } else {
+-      high = mid;
+-    }
+-  }
+-  new_batch_size = 0;
+-  for (const IdType& elem : num_pages) {
+-    new_batch_size += ceil_div(std::max(elem, 1), low);
+-  }
+-  return std::make_tuple(low, new_batch_size);
+-}
++// ============================== scheduler.cuh (kernel config) ==============================
+ 
+ // Thread-block shape and shared-memory size of the decode kernel. Upstream repeats these lines in
+-// the work estimation and in the dispatch function; NUM_STAGES_SMEM is 2 for compute capability >= 8.
++// the work estimation and in the dispatch function; NUM_STAGES_SMEM is 2 (upstream's value, restored).
+ template <uint32_t GROUP_SIZE, uint32_t HEAD_DIM, typename AttentionVariant, typename Params>
+ struct BatchDecodeKernelConfig {
+   using DTypeKV = typename Params::DTypeKV;
++  // Round 14: 2 cp.async stages (was 3); round 18 deletes the shared page-offset table, so the
++  // dynamic smem of the timed shape is 8192 B and 10 blocks/SM fit by smem (registers permitting).
+   static constexpr uint32_t NUM_STAGES_SMEM = 2;
+   static constexpr uint32_t vec_size = std::max(16UL / sizeof(DTypeKV), HEAD_DIM / 32UL);
+   static constexpr uint32_t bdx = HEAD_DIM / vec_size;
+@@ -1130,10 +1154,14 @@
+   static constexpr uint32_t tile_size_per_bdx =
+       GROUP_SIZE == 1 ? (sizeof(DTypeKV) == 1 ? 2U : 4U) : 1U;
+   // K+V buffer must also hold sync_state's float st.o (see kernel comment); take the max.
++  // Round 18: the uint32 page-offset table is gone, so dynamic smem of the timed shape is just
++  // 2*2*128*128*2 = 8192 B for K+V (8704 -> 8192 B), i.e. 10 blocks/SM by smem. The only extra bytes
++  // are sync_state's (m, d) pairs, which exist only when bdz > 1 (the timed shape has bdz == 1).
++  static constexpr uint32_t smem_md_bytes = bdz > 1 ? 2 * bdy * bdz * (uint32_t)sizeof(float) : 0U;
+   static constexpr uint32_t smem_size =
+       std::max(2 * NUM_STAGES_SMEM * tile_size_per_bdx * bdy * bdz * HEAD_DIM * sizeof(DTypeKV),
+                bdz * bdy * HEAD_DIM * sizeof(float)) +
+-      std::max(tile_size_per_bdx * num_threads * sizeof(DTypeKV*), 2 * bdy * bdz * sizeof(float));
++      smem_md_bytes;
+   static_assert(bdx <= 32);
+   static auto kernel() {
+     return paged_attention_kernel<NUM_STAGES_SMEM, tile_size_per_bdx, vec_size, bdx, bdy, bdz,
+@@ -1141,129 +1169,17 @@
+   }
+ };
+ 
+-/*!
+- * \brief Estimate the temporary buffer size and the maximum grid size for the
+- *   partition-kv BatchDecodeWithPagedKVCache kernel
+- * \param split_kv Whether to split the KV cache into multiple chunks
+- * \param max_grid_size The maximum grid size that can be used in a partiton-kv kernel
+- * \param max_num_pages_per_batch The maximum number of pages per batch
+- * \param new_batch_size The new batch size after the partition
+- * \param kv_indptr_h Host CSR page offsets: request b owns kv_indptr_h[b + 1] - kv_indptr_h[b] pages
+- */
+-template <uint32_t GROUP_SIZE, uint32_t HEAD_DIM, typename AttentionVariant, typename Params>
+-inline cudaError_t BatchDecodeWithPagedKVCacheWorkEstimationDispatched(
+-    bool& split_kv, uint32_t& max_grid_size, uint32_t& max_num_pages_per_batch,
+-    uint32_t& new_batch_size, uint32_t& gdy, uint32_t batch_size,
+-    typename Params::IdType* kv_indptr_h, const uint32_t num_qo_heads, const uint32_t page_size,
+-    cudaStream_t stream) {
+-  using IdType = typename Params::IdType;
+-  using Config = BatchDecodeKernelConfig<GROUP_SIZE, HEAD_DIM, AttentionVariant, Params>;
+-  const uint32_t num_kv_heads = num_qo_heads / GROUP_SIZE;
+-  gdy = num_kv_heads;
+-
+-  int num_blocks_per_sm = 0;
+-  int num_sm = 0;
+-  int dev_id = 0;
+-  FLASHINFER_CUDA_CALL(cudaGetDevice(&dev_id));
+-  FLASHINFER_CUDA_CALL(cudaDeviceGetAttribute(&num_sm, cudaDevAttrMultiProcessorCount, dev_id));
+-  FLASHINFER_CUDA_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+-      &num_blocks_per_sm, Config::kernel(), Config::num_threads, Config::smem_size));
+-  max_grid_size = num_blocks_per_sm * num_sm;
+-  if (batch_size * gdy >= max_grid_size) {
+-    split_kv = false;
+-    max_num_pages_per_batch = 1;
+-    for (uint32_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
+-      max_num_pages_per_batch = std::max<uint32_t>(
+-          max_num_pages_per_batch, kv_indptr_h[batch_idx + 1] - kv_indptr_h[batch_idx]);
+-    }
+-    new_batch_size = batch_size;
+-  } else {
+-    // compute max_num_pages_per_batch and new_batch_size
+-    std::vector<IdType> num_pages(batch_size);
+-    for (uint32_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
+-      num_pages[batch_idx] = kv_indptr_h[batch_idx + 1] - kv_indptr_h[batch_idx];
+-    }
+-    std::tie(max_num_pages_per_batch, new_batch_size) =
+-        PartitionPagedKVCacheBinarySearchMinNumPagePerBatch(
+-            max_grid_size, gdy, num_pages,
+-            std::max((unsigned int)128 / (unsigned int)page_size, (unsigned int)1U));
+-    if (new_batch_size == batch_size) {
+-      // do not use partition-kv kernel for short sequence, when not using CUDAGraph
+-      split_kv = false;
+-    } else {
+-      split_kv = true;
+-    }
+-  }
+-  return cudaSuccess;
+-}
+-
+-template <typename IdType>
+-inline auto DecodeSplitKVIndptr(IdType* indptr_h, uint32_t batch_size, uint32_t kv_chunk_size) {
+-  std::vector<IdType> request_indices, kv_tile_indices, o_indptr;
+-  o_indptr.push_back(0);
+-
+-  for (uint32_t batch_idx = 0; batch_idx < batch_size; batch_idx++) {
+-    uint32_t num_chunks_kv = ceil_div(
+-        std::max<uint32_t>(indptr_h[batch_idx + 1] - indptr_h[batch_idx], 1U), kv_chunk_size);
+-    for (uint32_t kv_tile_idx = 0; kv_tile_idx < num_chunks_kv; ++kv_tile_idx) {
+-      request_indices.push_back(batch_idx);
+-      kv_tile_indices.push_back(kv_tile_idx);
+-    }
+-    o_indptr.push_back(o_indptr.back() + num_chunks_kv);
+-  }
+-
+-  return std::make_tuple(request_indices, kv_tile_indices, o_indptr);
+-}
+-
+-// ============================== decode.cuh (dispatch) ==============================
+-
+-template <uint32_t GROUP_SIZE, uint32_t HEAD_DIM, typename AttentionVariant, typename Params>
+-cudaError_t BatchDecodeWithPagedKVCacheDispatched(Params params, typename Params::DTypeO* tmp_v,
+-                                                  float* tmp_s, cudaStream_t stream) {
+-  using Config = BatchDecodeKernelConfig<GROUP_SIZE, HEAD_DIM, AttentionVariant, Params>;
+-  const uint32_t num_qo_heads = params.num_qo_heads;
+-  const uint32_t num_kv_heads = params.paged_kv.num_heads;
+-  const uint32_t padded_batch_size = params.padded_batch_size;
+-  const uint32_t smem_size = Config::smem_size;
+-  auto kernel = Config::kernel();
+-  FLASHINFER_CUDA_CALL(
+-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+-  dim3 nblks(padded_batch_size, num_kv_heads);
+-  dim3 nthrs(Config::bdx, Config::bdy, Config::bdz);
+-
+-  if (tmp_v == nullptr) {
+-    // do not use partition-kv kernel
+-    params.partition_kv = false;
+-    void* args[] = {(void*)&params};
+-    FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
+-  } else {
+-    // use partition-kv kernel
+-    params.partition_kv = true;
+-    auto o = params.o;
+-    auto lse = params.lse;
+-    params.o = tmp_v;
+-    params.lse = tmp_s;
+-    void* args[] = {(void*)&params};
+-    FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
+-    FLASHINFER_CUDA_CALL(VariableLengthMergeStates(tmp_v, tmp_s, params.o_indptr, o, lse,
+-                                                   params.paged_kv.batch_size, nullptr,
+-                                                   num_qo_heads, HEAD_DIM, stream));
+-  }
+-  return cudaSuccess;
+-}
+-
+-// ============================== [GLUE] plan + run for this driver ==============================
+-
+-// [GLUE] Stands in for the float/int workspace buffers a FlashInfer caller allocates once and
+-// passes to plan() and run(). Scratch memory only (grown on demand, reused by later launches);
+-// nothing computed from the inputs is kept between launches.
++// ============================== [GLUE] run for this driver ==============================
++
++// [GLUE] Scratch memory only (grown on demand, reused by later launches); nothing computed from the
++// inputs is kept between launches. Only the float partial-state scratch (tmp_v, tmp_s) is needed:
++// there is no plan and no int scratch buffer, and nothing is copied between host and device per
++// launch.
+ struct DecodeWorkspace {
+-  void* float_buffer = nullptr;            // device: tmp_v, tmp_s
+-  void* int_buffer = nullptr;              // device: plan arrays
+-  void* page_locked_int_buffer = nullptr;  // pinned host staging for int_buffer
+-  size_t float_size = 0, int_size = 0;
+-
+-  cudaError_t reserve(size_t float_bytes, size_t int_bytes, cudaStream_t stream) {
++  void* float_buffer = nullptr;  // device: tmp_v, tmp_s
++  size_t float_size = 0;
++
++  cudaError_t reserve(size_t float_bytes, cudaStream_t stream) {
+     if (float_bytes > float_size) {
+       FLASHINFER_CUDA_CALL(cudaStreamSynchronize(stream));
+       FLASHINFER_CUDA_CALL(cudaFree(float_buffer));
+@@ -1271,22 +1187,10 @@
+       FLASHINFER_CUDA_CALL(cudaMalloc(&float_buffer, float_bytes));
+       float_size = float_bytes;
+     }
+-    if (int_bytes > int_size) {
+-      FLASHINFER_CUDA_CALL(cudaStreamSynchronize(stream));
+-      FLASHINFER_CUDA_CALL(cudaFree(int_buffer));
+-      FLASHINFER_CUDA_CALL(cudaFreeHost(page_locked_int_buffer));
+-      int_buffer = page_locked_int_buffer = nullptr, int_size = 0;
+-      FLASHINFER_CUDA_CALL(cudaMalloc(&int_buffer, int_bytes));
+-      FLASHINFER_CUDA_CALL(cudaMallocHost(&page_locked_int_buffer, int_bytes));
+-      int_size = int_bytes;
+-    }
+     return cudaSuccess;
+   }
+ };
+ 
+-// Follows csrc/batch_decode.cu: BatchDecodeWithPagedKVCachePlan (DecodePlanImpl) and then
+-// BatchDecodeWithPagedKVCacheRun. Upstream plans once per batch composition; here the plan is rebuilt
+-// on every launch, because the sequence lengths are only available on the device.
+ template <uint32_t GROUP_SIZE>
+ cudaError_t BatchDecodeWithPagedKVCachePlanAndRun(const half* q, const half* k_cache,
+                                                   const half* v_cache, const int32_t* block_table,
+@@ -1297,86 +1201,66 @@
+   using IdType = int32_t;
+   using Params = BatchDecodeParams<half, half, float, IdType>;
+   using AttentionVariant = DefaultAttention;
++  using Config = BatchDecodeKernelConfig<GROUP_SIZE, PA_HEAD_DIM, AttentionVariant, Params>;
+   constexpr uint32_t HEAD_DIM = PA_HEAD_DIM;
+   constexpr uint32_t page_size = PA_PAGE_SIZE;
+   static DecodeWorkspace workspace;
+ 
+-  // [GLUE] Copy the sequence lengths to the host and build the host page indptr the plan consumes.
+-  FLASHINFER_CUDA_CALL(workspace.reserve(0, batch_size * sizeof(IdType), stream));
+-  FLASHINFER_CUDA_CALL(cudaMemcpyAsync(workspace.page_locked_int_buffer, seq_lens,
+-                                       batch_size * sizeof(IdType), cudaMemcpyDeviceToHost,
+-                                       stream));
+-  FLASHINFER_CUDA_CALL(cudaStreamSynchronize(stream));
+-  std::vector<IdType> indptr_h(batch_size + 1, 0);
+-  for (uint32_t i = 0; i < batch_size; ++i) {
+-    const uint32_t kv_len = static_cast<const IdType*>(workspace.page_locked_int_buffer)[i];
+-    indptr_h[i + 1] = indptr_h[i] + ceil_div(kv_len, page_size);
+-  }
+-
+-  // ---- plan (DecodePlanImpl) ----
+-  bool split_kv;
+-  uint32_t max_grid_size, kv_chunk_size_in_pages, new_batch_size, gdy;
+-  FLASHINFER_CUDA_CALL((BatchDecodeWithPagedKVCacheWorkEstimationDispatched<
+-      GROUP_SIZE, HEAD_DIM, AttentionVariant, Params>(split_kv, max_grid_size,
+-                                                      kv_chunk_size_in_pages, new_batch_size, gdy,
+-                                                      batch_size, indptr_h.data(), num_qo_heads,
+-                                                      page_size, stream)));
+-  const size_t padded_batch_size = new_batch_size;
+-  auto [request_indices_vec, kv_tile_indices_vec, o_indptr_vec] =
+-      DecodeSplitKVIndptr(indptr_h.data(), batch_size, kv_chunk_size_in_pages);
+-
+-  const size_t request_indices_offset = 0;
+-  const size_t kv_tile_indices_offset = request_indices_offset + padded_batch_size;
+-  const size_t o_indptr_offset = kv_tile_indices_offset + padded_batch_size;
+-  const size_t kv_chunk_size_ptr_offset = o_indptr_offset + padded_batch_size + 1;
+-  const size_t dense_indptr_offset = kv_chunk_size_ptr_offset + 1;  // [GLUE]
+-  const size_t int_workspace_size = (dense_indptr_offset + batch_size + 1) * sizeof(IdType);
+-  const size_t v_offset = 0;
+-  const size_t s_offset = v_offset + num_qo_heads * padded_batch_size * HEAD_DIM;
+-  const size_t float_workspace_size =
+-      split_kv ? (s_offset + num_qo_heads * padded_batch_size) * sizeof(float) : 0;
+-  FLASHINFER_CUDA_CALL(workspace.reserve(float_workspace_size, int_workspace_size, stream));
+-
+-  IdType* int_h = static_cast<IdType*>(workspace.page_locked_int_buffer);
+-  std::copy(request_indices_vec.begin(), request_indices_vec.end(), int_h + request_indices_offset);
+-  std::copy(kv_tile_indices_vec.begin(), kv_tile_indices_vec.end(), int_h + kv_tile_indices_offset);
+-  std::copy(o_indptr_vec.begin(), o_indptr_vec.end(), int_h + o_indptr_offset);
+-  int_h[kv_chunk_size_ptr_offset] = kv_chunk_size_in_pages * page_size;
+-  for (uint32_t i = 0; i <= batch_size; ++i) {
+-    int_h[dense_indptr_offset + i] = i * max_pages_per_seq;  // [GLUE]
+-  }
+-  FLASHINFER_CUDA_CALL(cudaMemcpyAsync(workspace.int_buffer, int_h, int_workspace_size,
+-                                       cudaMemcpyHostToDevice, stream));
+-
+-  // ---- run (BatchDecodeWithPagedKVCacheRun) ----
+-  IdType* int_d = static_cast<IdType*>(workspace.int_buffer);
++  // Round 13: the grid is fixed by the shapes (chunks_per_seq x num_kv_heads x batch_size), so there
++  // is no occupancy query and no one-wave clamp any more. Only the opt-in shared-memory attribute is
++  // still needed (the GROUP_SIZE == 1 instantiation asks for > 48 KB of dynamic smem), and it is set
++  // once per instantiation.
++  static bool attr_set = false;
++  if (!attr_set) {
++    FLASHINFER_CUDA_CALL(cudaFuncSetAttribute(
++        Config::kernel(), cudaFuncAttributeMaxDynamicSharedMemorySize, Config::smem_size));
++    attr_set = true;
++  }
++  const uint32_t chunks_per_seq = pa_chunks_per_seq(max_pages_per_seq);
++
++  // float scratch: tmp_v [item][GROUP_SIZE][HEAD_DIM], tmp_s [item][num_qo_heads],
++  // item = (batch, chunk, kv head)
++  const size_t num_items = (size_t)batch_size * chunks_per_seq * num_kv_heads;
++  const size_t s_offset = num_items * GROUP_SIZE * HEAD_DIM;
++  const size_t float_workspace_size = (s_offset + num_items * num_qo_heads) * sizeof(float);
++  FLASHINFER_CUDA_CALL(workspace.reserve(float_workspace_size, stream));
++
++  float* tmp_v = static_cast<float*>(workspace.float_buffer);
++  float* tmp_s = tmp_v + s_offset;
++
++  // ---- run (one block per (chunk, kv head, sequence); no plan kernel, no plan in the blocks) ----
+   paged_kv_t<half, IdType> paged_kv(num_kv_heads, page_size, HEAD_DIM, batch_size, QKVLayout::kNHD,
+                                     const_cast<half*>(k_cache), const_cast<half*>(v_cache),
+-                                    const_cast<IdType*>(block_table), int_d + dense_indptr_offset,
++                                    const_cast<IdType*>(block_table), nullptr,
+                                     const_cast<IdType*>(seq_lens));
+   Params params;
+   params.q = const_cast<half*>(q);
+   params.paged_kv = paged_kv;
+-  params.o = out;
+-  params.lse = nullptr;
+-  params.padded_batch_size = padded_batch_size;
++  params.o = tmp_v;
++  params.o_final = out;
++  params.lse = tmp_s;
++  params.padded_batch_size = batch_size;
+   params.num_qo_heads = num_qo_heads;
+   params.q_stride_n = num_qo_heads * HEAD_DIM;
+   params.q_stride_h = HEAD_DIM;
+   params.sm_scale = sm_scale;
+-  params.request_indices = int_d + request_indices_offset;
+-  params.kv_tile_indices = int_d + kv_tile_indices_offset;
+-  params.o_indptr = int_d + o_indptr_offset;
+-  params.kv_chunk_size_ptr = int_d + kv_chunk_size_ptr_offset;
+-
+-  float* tmp_v = nullptr;
+-  float* tmp_s = nullptr;
+-  if (split_kv) {
+-    tmp_v = static_cast<float*>(workspace.float_buffer) + v_offset;
+-    tmp_s = static_cast<float*>(workspace.float_buffer) + s_offset;
+-  }
+-  return BatchDecodeWithPagedKVCacheDispatched<GROUP_SIZE, HEAD_DIM, AttentionVariant>(
+-      params, tmp_v, tmp_s, stream);
++  params.request_indices = nullptr;
++  params.kv_tile_indices = nullptr;
++  params.o_indptr = nullptr;
++  params.kv_chunk_size_ptr = nullptr;
++  params.partition_kv = false;
++  params.max_pages_per_seq = max_pages_per_seq;
++  params.chunks_per_seq = chunks_per_seq;
++
++  auto kernel = Config::kernel();
++  // Round 19: batch-fastest grid order (x = sequence, y = KV head, z = chunk); same block count.
++  kernel<<<dim3(batch_size, num_kv_heads, chunks_per_seq), dim3(Config::bdx, Config::bdy, Config::bdz),
++           Config::smem_size, stream>>>(params);
++
++  // ---- merge the per-chunk partial states (always; there is no unsplit path) ----
++  return VariableLengthMergeStates<GROUP_SIZE, float, float, IdType>(
++      tmp_v, tmp_s, out, nullptr, num_qo_heads, num_kv_heads, batch_size, seq_lens, chunks_per_seq,
++      stream);
+ }
+ 
+ }  // namespace flashinfer

@@ -1,0 +1,1 @@
+Raise occupancy from 9 to 10 blocks/SM (40 warps instead of 36) by adding __launch_bounds__(blockDim, 10) for 128-thread blocks, so the compiler caps registers at 51 instead of the current 53. Shared memory (8.5 KB) already allows 10 blocks, so registers were the only limiter; more resident warps give extra cover for the DRAM latency that still shows as ~3% DRAM idle.

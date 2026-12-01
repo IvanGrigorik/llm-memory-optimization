@@ -1,0 +1,590 @@
+{
+  "runner": "finder-fixer-rounds-v1",
+  "status": "complete",
+  "spec": {
+    "id": "memory_paged_attention_flashinfer",
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/memory/paged_attention_flashinfer",
+    "editable_paths": [
+      "kernel.cuh"
+    ],
+    "build": [
+      "nvcc",
+      "-O3",
+      "-lineinfo",
+      "-std=c++17",
+      "-arch={cuda_arch}",
+      "-Xcompiler",
+      "-fopenmp",
+      "{source_dir}/driver.cu",
+      "-o",
+      "{binary}"
+    ],
+    "run": [
+      "{binary}",
+      "--mode",
+      "{mode}",
+      "--size",
+      "{size}",
+      "--seed",
+      "{seed}",
+      "--warmups",
+      "{warmups}",
+      "--samples",
+      "{samples}"
+    ],
+    "correctness_cases": [
+      {
+        "id": "canonical_b64_h32_kv8_seed7",
+        "size": 64,
+        "seed": 7
+      },
+      {
+        "id": "tiny_b1_len1_seed5",
+        "size": 1,
+        "seed": 5
+      },
+      {
+        "id": "mha_b3_h4_partial_pages_seed11",
+        "size": 3,
+        "seed": 11
+      },
+      {
+        "id": "mqa_b2_h16_kv1_seed13",
+        "size": 2,
+        "seed": 13
+      },
+      {
+        "id": "long_b1_len65536_seed17",
+        "size": 65536,
+        "seed": 17
+      },
+      {
+        "id": "gqa_b8_h8_kv2_len2048_seed19",
+        "size": 8,
+        "seed": 19
+      }
+    ],
+    "performance_cases": [
+      {
+        "id": "canonical_b64_h32_kv8",
+        "size": 64,
+        "seed": 23
+      }
+    ],
+    "kernel_name": "paged_attention_kernel",
+    "atol": 3e-05,
+    "rtol": 0.001,
+    "description": "Decode attention over a paged KV cache: 64 sequences x 32 query heads (8 KV heads, grouped-query), head dim 128, 16-token pages, context lengths random in [1, 16384] (~615K tokens, ~2.5 GB of FP16 K and V).",
+    "provenance": "Project-owned driver (benchmarks/memory). The starting kernel is FlashInfer's batch decode attention with a paged KV cache (flashinfer-ai/flashinfer, commit c15d50bcb39317db9d71ad658131693b67b24183, Apache-2.0), extracted into one file and adapted to this driver's interface; lines marked [GLUE] differ from upstream.",
+    "contract": {
+      "interface": "launch_paged_attention(const __half* q, const __half* k_cache, const __half* v_cache, const int* block_table, const int* seq_lens, float* out, int batch, int num_q_heads, int num_kv_heads, int max_pages_per_seq, float scale, cudaStream_t stream)",
+      "semantics": "For each sequence b and query head h, with kv = h / (num_q_heads / num_kv_heads) and L = seq_lens[b]: s_t = scale * dot(q[b][h], K_t), out[b][h] = sum_t softmax(s)_t * V_t over tokens t < L. Token t of sequence b lives in physical page p = block_table[b * max_pages_per_seq + t / 16], slot t % 16; K_t = k_cache[((p * 16 + t % 16) * num_kv_heads + kv) * 128 + d], same layout for V. q and out are [batch][num_q_heads][128]. scale = 1/sqrt(128).",
+      "dtype": "q, K and V are FP16, out is FP32. Use FP32 (or wider) softmax statistics and accumulation; FP16 probabilities in the P*V product are fine. Inputs must stay unchanged and every output must be written.",
+      "supported_sizes": "HEAD_DIM = 128 and PAGE_SIZE = 16 are fixed. Timed: batch 64, 32 query heads, 8 KV heads, lengths uniform in [1, 16384], max_pages_per_seq 1024. Correctness also covers batch 1 with length 1, batch 3 with 4 heads (MHA) and lengths 17, 1, 33, batch 2 with 16 query heads on 1 KV head (MQA) and lengths 16384, 5, batch 1 with one 65536-token sequence (max_pages_per_seq 4096), and batch 8 with 8/2 heads and lengths up to 2048. Lengths are read from seq_lens on the device; num_q_heads is a multiple of num_kv_heads.",
+      "observable_outputs": "Every output is compared with a double-precision CPU softmax: |out - ref| <= 3e-5 + 1e-3 * |ref|, out is NaN-filled first, and inputs must be unchanged. Physical pages are shuffled; block-table entries past a sequence's last page are -1, and slots past its length (and spare pages) hold K = 0, V = 1000, so reading them fails the check. A 2048-value sample is also compared with the baseline kernel.",
+      "timing": "CUDA events on the supplied stream around each launch; ten warmups and paired batches versus the baseline (round 0). Allocation and input generation are excluded.",
+      "cache_policy": "The canonical K and V cache (~2.5 GB) is far above the 96 MiB L2.",
+      "build": "kernel.cuh is #included by the immutable driver.cu, which allocates data, calls launch_paged_attention on a non-default stream and checks results. One translation unit is compiled as: nvcc -O3 -lineinfo -std=c++17 -arch=<cuda_arch> -Xcompiler -fopenmp driver.cu (OpenMP is for the driver's CPU reference), with no -rdc or extra library. kernel.cuh must define launch_paged_attention and paged_attention_kernel and include its own headers. launch_paged_attention may launch several kernels and use temporary device memory it allocates and frees, as long as all work stays on the supplied stream.",
+      "restrictions": "Only kernel.cuh may change. Preserve the launch_paged_attention interface and the literal paged_attention_kernel name of the main kernel. Do not call cuSPARSE, CUB, Thrust, cuBLAS or any other library implementation. Do not edit the driver, shapes, distributions, timing or checks, do not cache results between calls, and do not special-case particular input values or distributions. Lengths and page placement differ between seeds."
+    },
+    "manifest_path": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/benchmarks/manifests/memory_paged_attention_flashinfer.yaml"
+  },
+  "config": {
+    "model": {
+      "model_id": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "api_key_env": "DEEPINFRA_API_KEY",
+      "stream": true,
+      "timeout": 120,
+      "max_tokens": 196608,
+      "reasoning_effort": "high",
+      "retries": {
+        "enabled": true,
+        "max_attempts": 10,
+        "initial_delay_seconds": 5,
+        "delay_step_seconds": 15,
+        "max_delay_seconds": 120
+      },
+      "input_cost_per_million": 0.098,
+      "output_cost_per_million": 0.294
+    },
+    "cuda_arch": "sm_89",
+    "sanitizer": "required",
+    "mode": "profiler_guided",
+    "strategy_guidance": {
+      "source": "memory_optimization_strategy.json",
+      "show_catalog": true
+    },
+    "method": "two_agent",
+    "agent_steps": {
+      "finder": 60,
+      "fixer": 60,
+      "single_agent": 150
+    },
+    "rlm": {
+      "enabled": true,
+      "persistent_finder": true,
+      "report_strategies": true,
+      "kernel_python": ".rlm-kernel/bin/python",
+      "context_window": 524288
+    },
+    "limits": {
+      "max_rounds": 20,
+      "max_repairs": 3,
+      "max_llm_calls": 100000,
+      "max_gpu_invocations": 5000,
+      "max_wall_minutes": null,
+      "max_cost_usd": 20
+    },
+    "timeouts": {
+      "build": 120,
+      "check": 600,
+      "timing": 180,
+      "profile": 600
+    },
+    "timing": {
+      "warmups": 2,
+      "batches": 1,
+      "samples_per_batch": 20
+    },
+    "profiling": {
+      "collect_systems": false
+    }
+  },
+  "strategy_guidance": {
+    "prompt_set": "memopt_prompts",
+    "source": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/memory_optimization_strategy.json",
+    "catalog_sha256": "c714009ecf9dee6b51b02c15692f675361a4100f1574493562914d4160e55f5c",
+    "prompts_sha256": "74a7eb41c49e276c635e5200510381792b5a45d1bf3a7a737d02a102cf3061fe"
+  },
+  "original": {
+    "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_00/source",
+    "source_hash": "0ffed2982d556b127cc19e60f1fe60aa8234837ad2c04dbf2bb25784b06de540"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "name": "round_00_baseline",
+      "strategies": [],
+      "base_round": null,
+      "correct": true,
+      "attempts": 0,
+      "summary": "Original seed kernel.",
+      "error": null,
+      "ms": 2.547472,
+      "speedup_vs_baseline": 1.0,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_00/source",
+      "source_hash": "0ffed2982d556b127cc19e60f1fe60aa8234837ad2c04dbf2bb25784b06de540",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_00/build/kernel"
+    },
+    {
+      "round": 1,
+      "name": "round_01_work-stealing-persistent-blocks-atomic-item-queue+device-side-launch-plan-no-per-launch-host-sync+finer-kv-chunks-to-shrink-the-end-of-kernel-tail",
+      "strategies": [
+        "Work-stealing persistent blocks (atomic item queue)",
+        "Device-side launch plan, no per-launch host sync",
+        "Finer KV chunks to shrink the end-of-kernel tail"
+      ],
+      "base_round": 0,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Fix: the merge kernel read the partial lse with the old chunk-only stride S[indptr[pos]*num_heads + head_idx], but partials are now stored per work item (item = chunk*num_kv_heads + kv_head), so it was only right for num_kv_heads == 1 (hence MQA passed and every kv_heads>1 case failed). Now Sbase = S + (indptr[pos]*num_kv + head_idx/group)*num_heads + head_idx with per-chunk stride s_item_stride = num_kv*num_heads (num_kv = num_heads/group, since num_kv_heads is not a kernel arg), used in the num_index_sets==1 fast path and the pipelined s_smem fill. V addressing unchanged (already correct: chunk stride num_heads*head_dim == num_kv*group*head_dim). Strategy changes from the round kept intact: device-side paged_attention_plan_kernel <<<1,256>>> (C=max(64, ceil(total_pages/(4*max_blocks))), chunk table, o_indptr, zeroed work counter, fixed-stride int scratch), no host sync/H2D plan (max_blocks from a cached occupancy query), persistent 1-D paged_attention_kernel pulling items via one atomicAdd broadcast through shared memory, math and cp.async 2-stage pipeline unchanged, tmp_v/tmp_s in [item][group][dim] / [item][num_qo_heads] layout.",
+      "error": null,
+      "ms": 2.57318401,
+      "speedup_vs_baseline": 0.9903870380416362,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_01/attempt-2/source",
+      "source_hash": "cb091fa3892134542948b559cab51c2829b3d401a9a2e73b84be985cdc2aed05",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_01/attempt-2/build/kernel"
+    },
+    {
+      "round": 2,
+      "name": "round_02_missing-reuse+producer-consumer-conflicts+all-kv-heads-per-block-chunk-ownership-8x-less-kv-read",
+      "strategies": [
+        "Missing reuse",
+        "Producer-consumer conflicts",
+        "All-KV-heads-per-block chunk ownership (8x less KV read)"
+      ],
+      "base_round": 1,
+      "correct": true,
+      "attempts": 4,
+      "summary": "Fix (correctness): with num_kv_heads < 8, loader threads whose l_kv >= num_kv_heads had a shared-memory destination past the narrower token row, and the kFillZero V load zero-filled those slots, wiping the next tokens' V (all kv<8 cases failed; kv=8 passed). Those threads now issue no cp.async at all (the commit group stays uniform). Unchanged strategy: one work item = (sequence, token chunk) owning ALL kv heads (each K/V row read once, ~8x less DRAM), blockDim=(16,32)=512 (threadIdx.y = q head, 16 lanes x 8 dims), 1 block/SM, persistent atomic queue; 5-stage cp.async pipeline of TOK=4 tokens in 80 KB smem, K/V separate, layout [token][kv][128] (= cache row order, so dst offset = row offset), one commit group per stage, wait_group<3>, two barriers per stage; per-thread online softmax over 4 logits, K kNoFill with out-of-range logits forced to -inf, V zero-filled; q heads >= num_qo_heads read a clamped q row and skip the store. Plan: one item per chunk, no 64-page minimum, PA_ITEMS_TARGET=6. Merge kernel, params, launch_paged_attention unchanged.",
+      "error": null,
+      "ms": 2.593632105,
+      "speedup_vs_baseline": 0.9822950930814452,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_02/attempt-4/source",
+      "source_hash": "1e62cfba7e95bda4e997efe9861a01db8c6ce0a24f0a493a8988b989c55a6fd1",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_02/attempt-4/build/kernel"
+    },
+    {
+      "round": 3,
+      "name": "round_03_zero-per-launch-host-overhead-device-plan-no-d2h-sync+keep-roofline-body-static-1-wave-grid-no-steal-loop",
+      "strategies": [
+        "Zero per-launch host overhead (device plan, no D2H sync)",
+        "Keep roofline body: static 1-wave grid, no steal loop"
+      ],
+      "base_round": 0,
+      "correct": true,
+      "attempts": 3,
+      "summary": "Two fixes. (1) Correctness bug from attempt 1: the partial-V store used a num_qo_heads*head_dim per-item stride while tmp_v is [item][GROUP_SIZE][head_dim]; now o + (item*bdy + ty)*head_dim + tx*vec_size with item = bx*gridDim.y + kv head, which also matches the merge kernel's num_qo_heads*head_dim per-chunk stride. (2) Racecheck: the plan kernel's warp/shared reduction plus the global o_indptr read-back in the same block were replaced by a strictly single-threaded search/prefix sum published through shared memory with one barrier; the chunk table is filled one thread per sequence, each recomputing its own prefix instead of reading o_indptr. Rest as intended: round 0's kernel body (bdx=16, bdy=GROUP_SIZE, bdz=max(128,bdx*bdy)/(bdx*bdy), 2 cp.async stages, same smem), device plan <<<1,256>>> with round 0's binary search (floor 8, n_chunks <= max_chunks = max_blocks/num_kv_heads, max_blocks cached), static one-wave grid (max_chunks, num_kv_heads) with early return past n_chunks, merge always run with the per-item stride fix.",
+      "error": null,
+      "ms": 2.58150411,
+      "speedup_vs_baseline": 0.9865442631427768,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_03/attempt-3/source",
+      "source_hash": "ec78ccf56a9d145c1a954c928f13493bc95888f8876ffdb2e626fc31c5eeea8a",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_03/attempt-3/build/kernel"
+    },
+    {
+      "round": 4,
+      "name": "round_04_per-block-plan-recompute-drop-the-plan-kernel+unfused-kernels-intermediate-round-trips-dram",
+      "strategies": [
+        "Per-block plan recompute (drop the plan kernel)",
+        "Unfused kernels (intermediate round-trips DRAM)"
+      ],
+      "base_round": 3,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Dropped the plan kernel: the decode plan (smallest chunk size C by binary search, per-sequence chunk\nbase offsets) is now recomputed inside every block by warp-synchronous helpers\n(plan_pages/plan_count_chunks/plan_chunk_size) that use only __shfl_xor_sync \u2014 no shared scratch, no\nbarrier, no global plan state, no int scratch buffer/cudaMalloc. Both the main and the merge kernel\ncall the same helpers, so their chunk tables agree exactly. The main kernel's warp 0 then publishes\nits own 4 scalars (batch, chunk_start, chunk_size, n_chunks) into 16 B of shared memory and the block\nexits uniformly if bx >= n_chunks; smem grew 9232 -> 9248 B, so 8 blocks/SM are kept. The dense\nblock-table stride (b * max_pages_per_seq) replaces the deleted indptr array; params gained\nmax_pages_per_seq and lost chunk_seq/start/end/n_chunks_ptr. Host path is now exactly two launches.\nDeviation from Finder: the plan is warp-local instead of a block-wide shared reduction (a block\nreduction costs ~0.5 us/block on top of a ~60 ns warp plan; a block-wide barrier is still used to\npublish the result). Kernel body, cp.async pipeline, layouts and math are round 3's, untouched.",
+      "error": null,
+      "ms": 2.56921601,
+      "speedup_vs_baseline": 0.9916301626969856,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_04/attempt-1/source",
+      "source_hash": "2fd1b0f43fd7cc2c4d696816236a45c8015541b3ec204848a5b4324948879e72",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_04/attempt-1/build/kernel"
+    },
+    {
+      "round": 5,
+      "name": "round_05_exact-one-wave-grid-8-blocks-sm-x-142-sms+two-launch-path-plan-folded-into-blocks-no-plan-kernel",
+      "strategies": [
+        "Exact one-wave grid (8 blocks/SM x 142 SMs)",
+        "Two-launch path: plan folded into blocks, no plan kernel"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 4's body untouched; only grid/occupancy plumbing changed to one exact resident wave. Added constexpr_min and pa_wave_blocks_per_sm(threads) (=8 for the 128-thread block, 4 for the 256-thread GROUP_SIZE==16 block, never timed), used as both the __launch_bounds__(bdx*bdy*bdz, pa_wave_blocks_per_sm(...)) minimum on paged_attention_kernel and as a clamp on the cached cudaOccupancyMaxActiveBlocksPerMultiprocessor result: max_blocks = 8*142 = 1136, grid = (1136/num_kv_heads, num_kv_heads) is one full wave for kv_heads 1/2/4/8 (timed case 142 x 8 = 1136 blocks, C = 306 pages, n_chunks = 142, no idle block, no chunk overlap). Deviation from Finder: not the literal __launch_bounds__(128, 8) but the same constant expressions, because the literal would mis-declare the 256-thread GROUP_SIZE==16 instantiation (regs clamped to 32). Register cap 64 (round 4: 55), no spill. Per-block warp plan, 4-scalar publish + uniform early return, bdx=16, bdy=GROUP_SIZE, 2 cp.async stages, 9232 B smem, partials and merge kernel are round 4's.",
+      "error": null,
+      "ms": 2.578656075,
+      "speedup_vs_baseline": 0.9879999565277429,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_05/attempt-1/source",
+      "source_hash": "e9a378a533dc3f30df20ff4807ea6029b51e14317224464295c839b95a4e6ce6",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_05/attempt-1/build/kernel"
+    },
+    {
+      "round": 6,
+      "name": "round_06_global-atomics-and-cross-block-exchange+single-launch-last-block-per-seq-kv-merges-partials+one-wave-grid-no-register-cap",
+      "strategies": [
+        "Global atomics and cross-block exchange",
+        "Single launch: last block per (seq,kv) merges partials",
+        "One-wave grid, no register cap"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Fix: the fused merge indexed tmp_v with the global query head instead of the group-local head (row = h, not kv_head*bdy+h), so only KV head 0 merged correctly. Now V + h*head_dim inside each item. Otherwise unchanged from the first attempt: merge kernel deleted, timed path = one cudaMemsetAsync of batch*num_kv int32 counters + one paged_attention_kernel launch; each block stores its partial, __threadfence, atomicAdd on done[seq*num_kv+kv], and the block seeing old == n_chunks-1 re-fences and merges with __ldcg (S index uses the global head, V row the group-local one), writing FP32 out. One-wave grid via cached occupancy clamped to 8 blocks/SM x 142 SMs = 1136 blocks, no __launch_bounds__; merge is __noinline__ (16 lanes x 8 floats per head, unroll 4); smem 9244 B.",
+      "error": null,
+      "ms": 2.56961596,
+      "speedup_vs_baseline": 0.9910773125802036,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_06/attempt-2/source",
+      "source_hash": "d78526b10d83b8492812d44a336ccf9fda862105e1b25707d0cca8f92cf0f5ba",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_06/attempt-2/build/kernel"
+    },
+    {
+      "round": 7,
+      "name": "round_07_one-wave-grid-1136-without-register-cap-two-launch-path+zero-per-launch-host-overhead-device-plan-no-d2h-sync",
+      "strategies": [
+        "One-wave grid 1136 without register cap (two-launch path)",
+        "Zero per-launch host overhead (device plan, no D2H sync)"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 4's file, with only the grid plumbing changed: the cached cudaOccupancyMaxActiveBlocksPerMultiprocessor result (9) is now clamped to kPA_BLOCKS_PER_SM = 8, so max_blocks = 8*142 = 1136, max_chunks = 142 for the timed kv_heads=8 case and grid = (142, 8) = 1136 = exactly one resident wave. No __launch_bounds__ anywhere on paged_attention_kernel, so registers stay at the compiler's 55 (round 4's count). Added constexpr_min and the kPA_BLOCKS_PER_SM constant; everything else (per-block warp plan, balanced sp split, cp.async 2-stage pipeline, bdx=16/bdy=GROUP_SIZE/bdz, 9248 B smem, partial stores, merge kernel, cached occupancy, no plan kernel, no atomics) is round 4 unchanged. Offline checks (no GPU here): with the timed distribution the plan lands at C~300 pages and n_chunks = 142 for 5 of 6 simulated seeds (141 for one), all correctness cases have n_chunks <= their new max_chunks (1, 3, 129, 142, 64). Did not profile, so grid/regs/DRAM numbers still need a measured run.",
+      "error": null,
+      "ms": 2.57638407,
+      "speedup_vs_baseline": 0.9888712322305269,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_07/attempt-1/source",
+      "source_hash": "51dfe79828553388609dd188b72d9b3b18b0faebc711ed1760f358630eca2626",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_07/attempt-1/build/kernel"
+    },
+    {
+      "round": 8,
+      "name": "round_08_producer-consumer-conflicts+3-stage-cp-async-pipeline-21-in-flight-slots-per-sm+right-size-the-merge-kernel-s-pipeline",
+      "strategies": [
+        "Producer-consumer conflicts",
+        "3-stage cp.async pipeline, 21 in-flight slots per SM",
+        "Right-size the merge kernel's pipeline"
+      ],
+      "base_round": 4,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 4's file with only the pipeline depth changed, as instructed. BatchDecodeKernelConfig::NUM_STAGES_SMEM 2 -> 3: smem 9248 -> 13312 B, so the (still cached) occupancy query returns 7 blocks/SM, giving max_blocks 994, max_chunks 124 for kv_heads 8, grid (124,8) = 992 = 7/SM and 7x3 = 21 in-flight cp.async stage slots per SM (84 KB) vs round 4's 18 (72 KB). Everything dependent stayed parametric: prologue issues 6 groups (3 K + 3 V), both waits are wait_group<2*num_stages_smem-1> = 5, static_assert(num_stages_smem <= bdx) still 3 <= 16, and the offset circular buffer's (iter+num_stages_smem)%bdx==0 refresh still lands before every consumer. Merge kernel's num_smem_stages 4 -> 2. One deviation: in the cached-occupancy init I now call cudaFuncSetAttribute (max dynamic smem) BEFORE cudaOccupancyMaxActiveBlocksPerMultiprocessor, because the GROUP_SIZE==1 instantiation needs 53 KB > 48 KB with 3 stages and would otherwise report 0 blocks. No __launch_bounds__, no clamp, block shape and math untouched.",
+      "error": null,
+      "ms": 2.5626560449999998,
+      "speedup_vs_baseline": 0.994168567791547,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_08/attempt-1/source",
+      "source_hash": "e8c4dd8c6a3e974f51ee633cc02522d343f80e77dd9d754530e6d219285ed363",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_08/attempt-1/build/kernel"
+    },
+    {
+      "round": 9,
+      "name": "round_09_single-launch-last-block-per-seq-kv-merges-partials+global-atomics-and-cross-block-exchange+skip-partial-round-trip-when-a-sequence-has-one-chunk",
+      "strategies": [
+        "Single launch: last block per (seq,kv) merges partials",
+        "Global atomics and cross-block exchange",
+        "Skip partial round trip when a sequence has one chunk"
+      ],
+      "base_round": 8,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 8's file with only the launch structure changed: ONE kernel launch per call. Deleted PersistentVariableLengthMergeStatesKernel/VariableLengthMergeStates and their launch; the last block of each (sequence, kv head) group merges the group's partials in an __noinline__ merge_partials (one warp per query head, 32 lanes x 4 floats, __ldcg on tmp_v/tmp_s: S by global head, V by group-local head) and writes FP32 out. Params gained out_final + done; the plan publish grew to 6 ints (first_chunk, nb_chunks), smem 13312 -> 13320 B, still 7 blocks/SM, grid 124x8=992. Per block: partial store -> __threadfence -> __syncthreads -> atomicAdd(done[b*nkv+kv]); the block seeing n-1 merges after a second __threadfence. One cudaMemsetAsync of batch*num_kv ints per call (new int scratch). A single-chunk group skips the partial round trip and writes out directly. The two plan scalars are read only in the epilogue to keep the hot loop's registers at round 8's count.",
+      "error": null,
+      "ms": 2.60555208,
+      "speedup_vs_baseline": 0.977561740005596,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_09/attempt-1/source",
+      "source_hash": "24de2bd681f95657cfd326251da248f4d7894e202544a49f2973818ff532c509",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_09/attempt-1/build/kernel"
+    },
+    {
+      "round": 10,
+      "name": "round_10_lean-register-only-merge-kernel-no-cp-async-no-smem+no-partial-round-trip-for-single-chunk-sequences+producer-consumer-conflicts",
+      "strategies": [
+        "Lean register-only merge kernel (no cp.async, no smem)",
+        "No partial round trip for single-chunk sequences",
+        "Producer-consumer conflicts"
+      ],
+      "base_round": 8,
+      "correct": true,
+      "attempts": 2,
+      "summary": "Fix: the merge kernel indexed the partials as if they were per (sequence, kv head) rows, but the main kernel stores them per work item = chunk*num_kv_heads + kv_head. That only worked for num_kv_heads == 1 (hence MQA passed, 8/2-KV cases failed). Now item0 = plan_base_chunk(b)*num_kv_heads + kv (new warp-uniform helper summing the same ceil_div(pages_b, C) the main kernel's plan uses), s_step = num_kv_heads*num_qo_heads, v_step = num_kv_heads*GROUP_SIZE*HEAD_DIM/4 float4s. Unchanged intent: round 8's main kernel body/hot loop byte-identical (3 cp.async stages, 13316 B smem, 7 blocks/SM, max_chunks 124, grid 124x8, no fences/atomics); merge is register-only, no smem/barrier/cp.async, __ldcg, warp per query head, lane = 4 dims, n_b==0 -> zeros, n_b==1 -> no-op because the main kernel wrote out directly via Params::o_final (plan publishes a 5th int).",
+      "error": null,
+      "ms": 2.557359935,
+      "speedup_vs_baseline": 0.9962274199779391,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_10/attempt-2/source",
+      "source_hash": "ac4fcbe56fe86e63434943a010cb0bdd71fa574aeb138e6feb5dc36b0ddc420e",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_10/attempt-2/build/kernel"
+    },
+    {
+      "round": 11,
+      "name": "round_11_per-warp-plan-no-shared-publish-or-barrier+9-blocks-sm-with-2-stage-pipeline-and-finer-chunks+lean-register-only-merge-kernel-no-cp-async-no-smem",
+      "strategies": [
+        "Per-warp plan, no shared publish or barrier",
+        "9 blocks/SM with 2-stage pipeline and finer chunks",
+        "Lean register-only merge kernel (no cp.async, no smem)"
+      ],
+      "base_round": 10,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 10's file with the plan moved into every warp's registers and the pipeline set to 2 stages.\n\nChanges: (1) NUM_STAGES_SMEM 3 -> 2 (prologue = 4 cp.async groups, both waits become wait_group<3>).\n(2) Deleted the shared plan publish and the __syncthreads() that preceded the prologue: every warp now runs plan_chunk_size + the base/n_b walk itself and keeps batch_idx, chunk_start, chunk_size, n_b in registers; the uniform `if (bx >= base) return;` stays before the prologue. The plan loop uses `lane = tid & 31` (bdx=16, so threadIdx.x is not the lane) so all warps and the merge kernel agree; the loop is byte-identical to plan_count_chunks' summation order, and offline simulation confirmed coverage/exactness for the timed and all correctness shapes.\n(3) kv_offset_smem and the register kv_offset array are uint32_t (cast to size_t at the pointer add). smem 13316 -> 8704 B (GQA8), so occupancy gives 10 blocks/SM, max_chunks 159, grid 159x8 = 1272; GROUP_SIZE==1 still fits (34 KB). Merge kernel unchanged except it computes C once; V by group-local head, S by global head.\n",
+      "error": null,
+      "ms": 2.5776160949999998,
+      "speedup_vs_baseline": 0.9883427132309244,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_11/attempt-1/source",
+      "source_hash": "193bc0ef54d63208480eeb37b350bba4bcfbea3ca91d94e8dd51bb8bc7b2a45c",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_11/attempt-1/build/kernel"
+    },
+    {
+      "round": 12,
+      "name": "round_12_uint32-page-offsets-for-a-9th-block-sm+round-0-geometry-2-stages-159-chunks-tail-ratio-1-24+lean-register-only-merge-kernel-no-cp-async-no-smem",
+      "strategies": [
+        "uint32 page offsets for a 9th block/SM",
+        "Round-0 geometry: 2 stages, 159 chunks, tail ratio 1.24",
+        "Lean register-only merge kernel (no cp.async, no smem)"
+      ],
+      "base_round": 10,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 10's file with only the geometry changed, as instructed. (1) kv_offset_smem and the register kv_offset[] are uint32_t (all KV offsets < 4.29e9); protective_get_kv_offset still returns size_t and is truncated on store, with an explicit (size_t) cast at the k_data/v_data pointer add. smem_md_bytes and Config::smem_size now use sizeof(uint32_t). (2) NUM_STAGES_SMEM 3 -> 2; everything dependent is parametric (wait_group<2*num_stages-1> = 3, prologue = 2 K + 2 V groups, static_assert 2 <= bdx). Timed case: dynamic smem 8724 B (was 13316), so the cached occupancy query returns 10 blocks/SM (9 if registers land at 56), max_blocks = 1420, max_chunks = 177, grid 177x8 = 1416, 18-20 cp.async stage slots per SM, plan C ~ 240 pages and a max/mean chunk load of ~1.18-1.25 (offline simulation over 4 seeds; at 9 blocks/SM / 159 chunks it is 1.24-1.29, round 0's 142 chunks were 1.28-1.32). Plan style, hot loop, partial stores, single-chunk direct-out path and the register-only merge kernel are byte-identical to round 10 (merge still calls plan_chunk_size with the same max_chunks, so the item indexing agrees). No __launch_bounds__, two launches, cached occupancy, cudaFuncSetAttribute before the query. Not profiled here (no GPU): verify grid 1416 (or 1272 at 9 blocks/SM), regs <= 56, no spills.",
+      "error": null,
+      "ms": 2.568176035,
+      "speedup_vs_baseline": 0.9920317202866509,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_12/attempt-1/source",
+      "source_hash": "aa30e1c6391dab2c40db7b2f43f75d646e86ae950d6d2a3b901bee7c64cc862c",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_12/attempt-1/build/kernel"
+    },
+    {
+      "round": 13,
+      "name": "round_13_plan-free-3-d-grid-chunk-index-from-blockidx+partials-indexed-by-batch-chunk-kv-head+lean-register-only-merge-kernel-no-cp-async-no-smem",
+      "strategies": [
+        "Plan-free 3-D grid: chunk index from blockIdx",
+        "Partials indexed by (batch, chunk, kv head)",
+        "Lean register-only merge kernel (no cp.async, no smem)"
+      ],
+      "base_round": 10,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 10's file with the decode plan deleted and the work item taken from a 3-D grid. (1) kPA_CHUNK_TOKENS = 4096 (256 pages); chunks_per_seq = max(1, ceil_div(max_pages_per_seq, 256)); launch = dim3(chunks_per_seq, num_kv_heads, batch) x (bdx=16, bdy=GROUP_SIZE, bdz). The kernel's whole prologue is now batch_idx=blockIdx.z, one __ldg(seq_lens+b), chunk_start=bx*4096, a uniform early return and chunk_size=min(4096, len-chunk_start); n_b=ceil_div(len,4096) is used only in the epilogue (n_b==1 still writes out directly). plan_pages/count_chunks/chunk_size/n_b/base_chunk, the 5-int shared publish, its barrier and Params::max_chunks are gone. (2) Partials are indexed (batch, chunk, kv head): item=(batch*gridDim.x+bx)*gridDim.y+kv; the merge kernel is round 10's register-only body (__ldcg, warp per query head, lane=4 dims) but computes n_b=ceil_div(len,4096) and item0=pos*chunks_per_seq*num_kv+kv itself, one block per (seq,kv). Unchanged: 3 cp.async stages, wait_group<5>, PrefetchMode::kPrefetch, page-offset prologue with the (iter+3)%16==0 refresh, compute_qk/update_local_state/sync_state, no __launch_bounds__, no atomics/fences, two launches. Deviations: the occupancy query/one-wave clamp is deleted (grid is now fixed by the shapes; cudaFuncSetAttribute still set once) and smem_size drops the plan's 20 B (13316 -> 13296 B for GQA8). Expected grid 4x8x64 = 2048 blocks, no spills.",
+      "error": null,
+      "ms": 2.55883193,
+      "speedup_vs_baseline": 0.9955855189754491,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_13/attempt-1/source",
+      "source_hash": "5b1d76546bd8c037eeb2d3674689c5191da04e86a203d2bba4b78f5b89ddb119",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_13/attempt-1/build/kernel"
+    },
+    {
+      "round": 14,
+      "name": "round_14_2-stage-pipeline-uint32-offsets-for-9-10-blocks-sm+one-exact-resident-wave-of-plan-free-blocks+lean-register-only-merge-kernel-no-cp-async-no-smem",
+      "strategies": [
+        "2-stage pipeline + uint32 offsets for 9-10 blocks/SM",
+        "One exact resident wave of plan-free blocks",
+        "Lean register-only merge kernel (no cp.async, no smem)"
+      ],
+      "base_round": 13,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 13 with only the occupancy geometry changed. (1) NUM_STAGES_SMEM 3 -> 2; everything dependent is parametric (wait_group<2*num_stages-1> = 3, prologue = 2 K + 2 V groups, static_assert 2 <= bdx, the (iter+num_stages)%bdx==0 offset refresh still lands one slab ahead). (2) kv_offset_smem and the register kv_offset[] are uint32_t: protective_get_kv_offset still returns size_t and is truncated on store, with an explicit (size_t) cast at all four k_data/v_data adds; smem_md_bytes and Config::smem_size use sizeof(uint32_t). Timed shape dynamic smem 13296 -> 8704 B (8192 K+V + 512 offset table) => 10 blocks/SM by smem (9 if regs land at 56); GQA groups 1/2/3/4/6/8/16 need 34816/8704/6656/8704/6656/8704/17408 B. Byte-identical to round 13: plan-free grid dim3(4,8,64)=2048 with the uniform early return, 4096-token chunks, bdx16/bdy=GROUP_SIZE/bdz, tile_size_per_bdx, compute_qk/update_local_state/sync_state, n_b==1 direct-out, register-only merge kernel, no __launch_bounds__, no atomics/fences, two launches. Not profiled (no GPU here).",
+      "error": null,
+      "ms": 2.542191985,
+      "speedup_vs_baseline": 1.002158733499429,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_14/attempt-1/source",
+      "source_hash": "53cd164deb66dc38af41ee359dfdb372d8795460dc04eb7364a68429809af69e",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_14/attempt-1/build/kernel"
+    },
+    {
+      "round": 15,
+      "name": "round_15_one-warp-per-batch-kv-head-merge-task+unroll-the-partial-load-chain-by-4+lean-register-only-merge-kernel-no-cp-async-no-smem",
+      "strategies": [
+        "One warp per (batch, kv, head) merge task",
+        "Unroll the partial-load chain by 4",
+        "Lean register-only merge kernel (no cp.async, no smem)"
+      ],
+      "base_round": 14,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Rewrote ONLY the merge kernel of round 14; the main kernel is byte-identical (2 cp.async stages, uint32 page offsets, kPA_CHUNK_TOKENS=4096, grid dim3(chunks_per_seq, num_kv_heads, batch), early return, n_b==1 direct-out, same math). Merge is now one warp per (batch, kv head, query head) task: gwarp = blockIdx.x*8 + (threadIdx.x>>5), pos = gwarp/num_qo_heads, h = gwarp%num_qo_heads, kv = h/GROUP_SIZE, w = h%GROUP_SIZE; launch grid = ceil_div(batch*num_qo_heads, 8) blocks x 256 threads (256 blocks for the timed shape) instead of batch*num_kv_heads blocks x 256. The chunk loop is unrolled 4x: four independent __ldcg loads (S by global head, V by group-local head, both __ldcg) issue before the merges, then a scalar tail; still register-only, no smem/barrier/cp.async, no __launch_bounds__. n_b = ceil_div(seq_lens[pos], kPA_CHUNK_TOKENS), n_b==0 -> zeros, n_b==1 -> no-op. Deviation: added fmaxf(.,-inf) clamps in the merge exponent (as in state_t::merge) so an empty partial (-inf lse) cannot make -inf-(-inf)=NaN. Expect ~6 us less launch+latency overhead.",
+      "error": null,
+      "ms": 2.5445600749999997,
+      "speedup_vs_baseline": 1.001213520179908,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_15/attempt-1/source",
+      "source_hash": "126f6b81b56486e42c660a46a08bc8f5366d942dac760b340b70ad0a7c122233",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_15/attempt-1/build/kernel"
+    },
+    {
+      "round": 16,
+      "name": "round_16_l2-evict-first-on-the-streaming-kv-cp-async-loads+l2-evict-last-on-the-partial-stores-so-the-merge-hits-l2+lean-register-only-merge-kernel-no-cp-async-no-smem",
+      "strategies": [
+        "L2 evict_first on the streaming KV cp.async loads",
+        "L2 evict_last on the partial stores so the merge hits L2",
+        "Lean register-only merge kernel (no cp.async, no smem)"
+      ],
+      "base_round": 14,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 14's file with only the two L2 cache-policy edits (hot loop, geometry, merge kernel untouched). (1) KV cp.async: both pred_load_128b variants now use cp.async.cg.shared.global.L2::cache_hint with a createpolicy.fractional.L2::evict_first policy; the 0/16 src_in_bytes zero-fill and the @p guard are unchanged. Deviation: the policy is created inside each asm block (local .reg .b64) instead of once per thread in a live 64-bit register, because round 14 sits at ~56 registers and 2 more would drop a resident block/SM; also dropped the .L2::128B prefetch hint (Finder's allowed fallback - it cannot be combined with cache_hint). (2) Partial stores: same addresses/values as st.o.cast_store and lse[...]=..., but as st.global.L2::cache_hint.v4.f32 / .f32 with an evict_last policy created in-block; the n_b==1 direct-out path and the tz==0 guard are unchanged. No fences, no atomics, no added barriers, merge kernel byte-identical (__ldcg, no policy). Expect main-kernel dram bytes_read ~2.2281 GB and the merge to hit L2.",
+      "error": null,
+      "ms": 2.5342559849999997,
+      "speedup_vs_baseline": 1.0049308791511053,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_16/attempt-1/source",
+      "source_hash": "88adcc5b27b25d3df62c0b29d93529263b582732c7195a12b616daa20898c246",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_16/attempt-1/build/kernel"
+    },
+    {
+      "round": 17,
+      "name": "round_17_halve-the-chunk-to-2048-tokens-tail-ratio-1-34-1-14+l2-evict-first-on-the-streaming-kv-cp-async-loads+l2-evict-last-on-the-partial-stores-so-the-merge-hits-l2",
+      "strategies": [
+        "Halve the chunk to 2048 tokens: tail ratio 1.34 -> 1.14",
+        "L2 evict_first on the streaming KV cp.async loads",
+        "L2 evict_last on the partial stores so the merge hits L2"
+      ],
+      "base_round": 16,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 16's file with one constant changed: kPA_CHUNK_TOKENS 4096 -> 2048 (128 pages), as Finder asked. Everything else is byte-identical: 2 cp.async stages, uint32 page offsets, L2::evict_first on the KV cp.async loads, L2::evict_last on the partial stores, plan-free grid dim3(chunks_per_seq, num_kv_heads, batch), uniform early return, n_b==1 direct-out path, block shape, math, and the register-only merge kernel. All derived quantities follow automatically: chunks_per_seq = ceil_div(max_pages_per_seq,128) -> 8 for the timed case (grid 8x8x64 = 4096 blocks, 2384 useful, 1.68 waves at 10 blocks/SM) and 32 for the 65536-token case; workspace is batch*chunks_per_seq*num_kv_heads items (4096 -> tmp_v 16 MB, tmp_s 0.5 MB) and the merge's n_b = ceil_div(len,2048). No hard-coded sizes; coverage chunks_per_seq*2048 >= 16*max_pages_per_seq verified. Updated only the surrounding comments. Not profiled here (no GPU).",
+      "error": null,
+      "ms": 2.539936065,
+      "speedup_vs_baseline": 1.0030173850065,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_17/attempt-1/source",
+      "source_hash": "45848ba1fc7c15cc4fd429833ea10bcbc1c3795c01a201b37734abb6313e1fa5",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_17/attempt-1/build/kernel"
+    },
+    {
+      "round": 18,
+      "name": "round_18_register-page-offsets-delete-the-shared-offset-rotation+l2-evict-first-on-the-streaming-kv-cp-async-loads+l2-evict-last-on-the-partial-stores-so-the-merge-hits-l2",
+      "strategies": [
+        "Register page offsets: delete the shared offset rotation",
+        "L2 evict_first on the streaming KV cp.async loads",
+        "L2 evict_last on the partial stores so the merge hits L2"
+      ],
+      "base_round": 16,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 16 + Finder's register page offsets. Deleted kv_offset_smem, its prologue fill, the (iter+num_stages)%bdx==0 refresh branch and the table lookup; added a __forceinline__ helper pa_kv_offset(params, packed_page_iter_base, kv_head, abs_tok, tx, last_indptr) that returns the uint32 KV offset in the consumer's own registers (page_iter via /16 shift-mask, same last_indptr bound and max(.,0) clamp as protective_get_kv_offset). abs_tok = it*kTokensPerIter + (tz*bdy+ty)*tile + j, kTokensPerIter = tile*bdy*bdz, so it matches both the old predicate and the consumer row; the (size_t) cast, L2 evict_first cp.async and evict_last partial stores are untouched. Deviations: (1) computed inline instead of Finder's 2-entry page_id prefetch - the branch costs no issue slot when the same warp issues the loads, and it keeps registers minimal (verify <=51); (2) also deleted the now-pointless prologue block.sync(); (3) smem_md bytes are reserved only when bdz>1. Dynamic smem 8704 -> 8192 B, grid 2048, math/merge kernel unchanged.",
+      "error": null,
+      "ms": 2.53132796,
+      "speedup_vs_baseline": 1.0064725433681063,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_18/attempt-1/source",
+      "source_hash": "b0e395e221f90e99ad00eb9321f1514ac068202bb4c6fa4ffb4b7ba6b2c0d10f",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_18/attempt-1/build/kernel"
+    },
+    {
+      "round": 19,
+      "name": "round_19_batch-fastest-grid-order-per-sm-load-1-325-1-277+register-page-offsets-delete-the-shared-offset-rotation+l2-evict-first-on-the-streaming-kv-cp-async-loads",
+      "strategies": [
+        "Batch-fastest grid order: per-SM load 1.325 -> 1.277",
+        "Register page offsets: delete the shared offset rotation",
+        "L2 evict_first on the streaming KV cp.async loads"
+      ],
+      "base_round": 18,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 18's file with only the grid mapping flipped to batch-fastest, exactly as instructed: host launch dim3(batch_size, num_kv_heads, chunks_per_seq) (same 4096 blocks), kernel reads batch_idx=blockIdx.x, kv_head_idx=blockIdx.y, chunk_idx=blockIdx.z, chunk_start=chunk_idx*4096, same uniform early return and chunk_size; the partial index is the unchanged formula item=(batch*chunks_per_seq+chunk)*num_kv_heads+kv with chunks_per_seq now passed in Params (new uint32 field, read only in the epilogue) because gridDim.x is the batch size. len_b is still one seq_lens load per block, same address for all threads. Everything else is byte-identical: 2 cp.async stages, register pa_kv_offset (no shared table), L2::evict_first on KV cp.async, L2::evict_last on partial stores, kPA_CHUNK_TOKENS=4096, n_b==1 direct-out, bdx=16, bdy=GROUP_SIZE, bdz, compute_qk/update_local_state/sync_state, register-only merge kernel, two launches, no atomics/fences/launch_bounds. Expected: 50-51 regs, 8192 B smem, DRAM read 2.2327 GB; verify per-SM load 1.325 -> ~1.277 and Duration < 2.5293 ms.",
+      "error": null,
+      "ms": 2.5226719400000004,
+      "speedup_vs_baseline": 1.0098816217855102,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_19/attempt-1/source",
+      "source_hash": "4192bc7ff8143c342f69d34eda7b51d952dfe1ccda3231b5797604518458997a",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_19/attempt-1/build/kernel"
+    },
+    {
+      "round": 20,
+      "name": "round_20_11-blocks-sm-via-a-46-register-launch-bound+batch-fastest-grid-order-per-sm-load-1-325-1-277+register-page-offsets-delete-the-shared-offset-rotation",
+      "strategies": [
+        "11 blocks/SM via a 46-register launch bound",
+        "Batch-fastest grid order: per-SM load 1.325 -> 1.277",
+        "Register page offsets: delete the shared offset rotation"
+      ],
+      "base_round": 19,
+      "correct": true,
+      "attempts": 1,
+      "summary": "Round 19 + Finder's last lever. (1) Per-instantiation launch bound on paged_attention_kernel: __launch_bounds__(bdx*bdy*bdz, PA_MIN_BLOCKS(bdx*bdy*bdz)) with PA_MIN_BLOCKS(t) = (t==128)?11:5, so the timed 128-thread block (GROUP_SIZE 8, bdz 1) targets 11 blocks/SM (46-register budget, smem allows exactly 11) while the 256-thread GROUP_SIZE 16 block keeps a 51-register budget instead of 23. (2) To pay for the 46 registers without spilling, Finder's option b: n_b is no longer kept live across the KV loop - the epilogue recomputes it from one broadcast seq_lens load (n_b_ep) and uses it for the n_b==1 direct-out test. Nothing else changed: same block shape (bdx 16, bdy GROUP_SIZE, bdz), 2 cp.async stages, kPA_CHUNK_TOKENS 4096, batch-fastest grid dim3(batch, kv_heads, chunks), register pa_kv_offset (no shared table), L2 evict_first on KV cp.async, L2 evict_last on partial stores, item = (batch*chunks_per_seq + chunk)*num_kv_heads + kv, register-only merge kernel untouched, no launch bound on the merge. No GPU/profiler here, so registers/spill/dram numbers still need a measured run; revert to round 19 byte for byte if it does not beat 2.5202 ms.",
+      "error": null,
+      "ms": 2.53523207,
+      "speedup_vs_baseline": 1.0049162856321865,
+      "source_dir": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_20/attempt-1/source",
+      "source_hash": "3e9bc574253fac2359ba25013db876ff7f0f0e10ca5c18697e1f1dfd4a0b9eb6",
+      "binary": "/workspace/thrib/Projects/memory_aware_LLM_agent_optimization/runs/20261130T173415Z_final_paged_attention_flashinfer_baseline_two_agent_rlm_20rounds/internal/rounds/round_20/attempt-1/build/kernel"
+    }
+  ],
+  "best": 19,
+  "round": 20,
+  "usage": {
+    "llm_calls": 645,
+    "gpu_invocations": 813,
+    "cost_usd": 3.8512597619999975,
+    "llm_retries": 0,
+    "llm_failed_attempts": 0,
+    "elapsed_seconds": 14147.191101642995,
+    "input_tokens": 34365186,
+    "output_tokens": 1644461,
+    "reasoning_tokens": 1407726,
+    "reasoning_tokens_reported_responses": 645,
+    "reasoning_tokens_missing_responses": 0
+  },
+  "device": {
+    "sm_clock_khz": 2505000.0,
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "memory_bus_width_bits": 384.0,
+    "l2_cache_bytes": 100663296.0,
+    "blocks_per_sm_max": 24.0,
+    "registers_per_sm": 65536.0,
+    "registers_per_thread_max": 255.0,
+    "shared_memory_per_block_bytes": 49152.0,
+    "shared_memory_per_block_optin_bytes": 101376.0,
+    "shared_memory_per_sm_bytes": 102400.0,
+    "threads_per_block_max": 1024.0,
+    "threads_per_sm_max": 1536.0,
+    "memory_clock_khz": 10001000.0,
+    "sm_count": 142.0,
+    "warp_size": 32.0
+  },
+  "baseline_ready": true,
+  "reason": "Completed all 20 optimization rounds"
+}

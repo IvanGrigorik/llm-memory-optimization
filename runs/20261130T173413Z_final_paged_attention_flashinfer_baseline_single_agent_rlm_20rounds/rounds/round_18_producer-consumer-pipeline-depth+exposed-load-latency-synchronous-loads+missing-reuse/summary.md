@@ -1,0 +1,1 @@
+Round 15's kernel with one launch-configuration change: BDZ = 16/GROUP instead of 8/GROUP, so a stage covers 16 tokens with 256-thread blocks instead of 8 tokens with 128-thread blocks. That halves the number of __syncthreads and the stage bookkeeping for the same 40 warps/SM (5 blocks of 8 warps, 16.7 KB shared). Pipeline, page-offset cache and 256B L2 hint unchanged.

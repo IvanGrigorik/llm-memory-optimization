@@ -1,0 +1,1 @@
+Fixed the shared page-index table sizing (it must hold cpg entries, which is now up to 512, so it is allocated as cpg*4 bytes and (m,d) follows it). Keeps the round-6 design: 2 chunks per sequence, direct final store when a block covers a whole sequence, 16-token cp.async stages with 3 ring buffers, 4 blocks/SM.
