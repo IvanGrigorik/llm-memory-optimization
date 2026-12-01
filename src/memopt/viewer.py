@@ -30,6 +30,13 @@ def _attempts(root, work):
     return attempts
 
 
+def _traces(root, work):
+    """Saved agent conversations of one round: RLM/agent traces, or the Judge and Coder calls of method cudaforge."""
+    files = {role: work / f"{role}_trace.json" for role in ("finder", "fixer", "single_agent")}
+    files["cudaforge"] = work / "cudaforge_calls.json"
+    return {role: path.relative_to(root).as_posix() for role, path in files.items() if path.is_file()}
+
+
 def _rounds(root):
     """Round folders rounds/round_NN_<strategies>/, plus a round still in progress."""
     rounds = []
@@ -41,8 +48,7 @@ def _rounds(root):
         number = int(directory.name[6:8])
         published.add(number)
         work = root / "internal/rounds" / f"round_{number:02d}"
-        traces = {role: rel(work / f"{role}_trace.json") for role in ("finder", "fixer", "single_agent")
-                  if (work / f"{role}_trace.json").is_file()}
+        traces = _traces(root, work)
         rounds.append({"number": number, "name": directory.name, "path": rel(directory),
                        "results": _json(directory / "results.json", {}), "traces": traces,
                        "attempts": _attempts(root, work), "in_progress": False})
@@ -50,8 +56,7 @@ def _rounds(root):
         number = int(work.name[6:8])
         if number in published or not work.is_dir() or work.is_symlink():
             continue
-        traces = {role: rel(work / f"{role}_trace.json") for role in ("finder", "fixer", "single_agent")
-                  if (work / f"{role}_trace.json").is_file()}
+        traces = _traces(root, work)
         choice = (_json(work / "finder_trace.json", {}) or {}).get("output") or {}
         rounds.append({"number": number, "name": f"round_{number:02d}", "path": None,
                        "results": {"base_round": choice.get("base_round"), "strategies": choice.get("strategies") or []}

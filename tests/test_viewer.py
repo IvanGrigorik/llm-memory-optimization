@@ -166,3 +166,10 @@ def test_detail_carries_the_expert_reference_of_its_benchmark(library):
         benchmark: {"name": "Expert", "cases": {"case": {"ms": 0.5}}}, "other": {"name": "Other", "cases": {}}}))
     assert library.detail("sample-run")["reference"] == {"name": "Expert", "cases": {"case": {"ms": 0.5}}}
     assert "expert_reference.json" not in [run["id"] for run in library.index()["runs"]]
+
+
+def test_cudaforge_round_lists_its_judge_and_coder_calls(library):
+    write_json(library.root / "sample-run/internal/rounds/round_02/cudaforge_calls.json",
+               [{"agent": "judge", "system": "s", "user": "u", "reply": "{}"}])
+    traces = library.detail("sample-run")["rounds"][2]["traces"]
+    assert traces["cudaforge"] == "internal/rounds/round_02/cudaforge_calls.json"

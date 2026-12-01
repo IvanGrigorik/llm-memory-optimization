@@ -40,7 +40,7 @@ function render() {
   state.details.clear();
   const r=state.run,s=r.summary,u=s.usage||{};
   const current=s.layout==='rounds';
-  $('overview').innerHTML=`<p class="eyebrow">SAVED RUN / ${s.method==='single_agent'?'SINGLE AGENT':'FINDER → FIXER'}${s.rlm?' · RLM':''}</p><h1>${esc(s.benchmark)}</h1><div class="run-path">${esc(s.id)}</div><div class="meta">${badge(s.status)}${badge(s.mode)}${badge(s.model)}${badge('Effort: '+(s.reasoning_effort||'not recorded'))}</div><div class="stats">${[['Best vs baseline',speed(s.speedup)],['Best round',s.best||'—'],['Rounds',`${s.completed_rounds}/${s.target_rounds||'—'}`],['Correct rounds',current?`${s.correct} / ${s.rounds}`:'—'],['Model cost',u.cost_usd==null?'Unknown':`$${u.cost_usd.toFixed(4)}`],['Reasoning tokens',num(u.reasoning_tokens)]].map(([k,v])=>`<div class="stat"><strong>${esc(v)}</strong><span>${k}</span></div>`).join('')}</div>${s.reason?`<p class="muted">${esc(s.reason)}</p>`:''}`;
+  $('overview').innerHTML=`<p class="eyebrow">SAVED RUN / ${s.method==='single_agent'?'SINGLE AGENT':s.method==='cudaforge'?'CUDAFORGE-STYLE · JUDGE → CODER':'FINDER → FIXER'}${s.rlm?' · RLM':''}</p><h1>${esc(s.benchmark)}</h1><div class="run-path">${esc(s.id)}</div><div class="meta">${badge(s.status)}${badge(s.mode)}${badge(s.model)}${badge('Effort: '+(s.reasoning_effort||'not recorded'))}</div><div class="stats">${[['Best vs baseline',speed(s.speedup)],['Best round',s.best||'—'],['Rounds',`${s.completed_rounds}/${s.target_rounds||'—'}`],['Correct rounds',current?`${s.correct} / ${s.rounds}`:'—'],['Model cost',u.cost_usd==null?'Unknown':`$${u.cost_usd.toFixed(4)}`],['Reasoning tokens',num(u.reasoning_tokens)]].map(([k,v])=>`<div class="stat"><strong>${esc(v)}</strong><span>${k}</span></div>`).join('')}</div>${s.reason?`<p class="muted">${esc(s.reason)}</p>`:''}`;
   if(!current){
     $('journey').innerHTML='';$('evaluations').innerHTML='';
     $('timeline').innerHTML=`<p class="empty">This run uses an older folder layout. Its saved files are listed below.</p>`+fold('Run context · configuration, hardware and usage',panel('Configuration',r.config)+panel('Benchmark contract',r.spec)+panel('Hardware',r.hardware)+panel('Usage',u))+(s.layout==='probe'?fold('Saved model responses','<div data-probe></div>'):'');
@@ -85,7 +85,7 @@ function roundView(r) {
   const checks=['build','cases','heldout','sanitizer'].map(k=>badge(`${k}: ${c[k]||'—'}`,c[k]==='passed'?'good':c[k]==='failed'?'bad':'')).join('');
   const resultsBody=`<div class="meta">${badge(roundStatus(r),results.correct?'good':'bad')}${badge('vs baseline: '+speed(perf.speedup_vs_baseline))}${badge('time: '+(perf.ms==null?'—':Number(perf.ms).toFixed(4)+' ms'+spread(perf.min_ms,perf.max_ms)))}${badge('baseline: '+(perf.baseline_ms==null?'—':Number(perf.baseline_ms).toFixed(4)+' ms'+spread(perf.baseline_min_ms,perf.baseline_max_ms)))}${r.number?badge('attempts: '+(results.attempts??'—')):''}</div><div class="meta">${checks}</div>${c.error?`<p class="error">${esc(c.error)}</p>`:''}${panel('results.json',results)}`;
   const failedAttempts=r.attempts.filter(a=>a.checked&&!a.correct).length;
-  return `<details class="card round" id="round-${r.number}" data-search="${esc((r.name+' '+text(results)).toLowerCase())}" ${r.number===state.run.rounds[1]?.number?'open':''}><summary><strong class="summary-text">Round ${r.number}<small>${esc(strategies)}</small></strong>${badge(roundStatus(r),results.correct?'good':Object.keys(results).length?'bad':'')}${badge(speed(perf.speedup_vs_baseline)+' vs baseline')}${results.base_round!=null?badge('built on round '+results.base_round):''}${r.attempts.length?badge(`${r.attempts.length} ${r.attempts.length===1?'attempt':'attempts'}${failedAttempts?` · ${failedAttempts} failed`:''}`,failedAttempts?'bad':''):''}</summary><div class="body">${r.in_progress?'<p class="muted">This round is still running. Its kernel, profile, summary and results appear when it finishes.</p>':`<p class="run-path">${esc(r.path)}</p>${fold('Kernel',files(r.path+'/kernel/'))}${fold(state.run.summary.method==='single_agent'?'Profile · returned to the agent':'Profile · what Finder reads',profileView(r))}${fold('Summary',`<div data-file="${esc(r.path+'/summary.md')}" data-binary="false"></div>`)}${fold('Results · correctness & performance',resultsBody)}`}${r.number===0?'':`<div class="conversation" data-round-transcript="${r.number}"></div>`}</div></details>`;
+  return `<details class="card round" id="round-${r.number}" data-search="${esc((r.name+' '+text(results)).toLowerCase())}" ${r.number===state.run.rounds[1]?.number?'open':''}><summary><strong class="summary-text">Round ${r.number}<small>${esc(strategies)}</small></strong>${badge(roundStatus(r),results.correct?'good':Object.keys(results).length?'bad':'')}${badge(speed(perf.speedup_vs_baseline)+' vs baseline')}${results.base_round!=null?badge('built on round '+results.base_round):''}${r.attempts.length?badge(`${r.attempts.length} ${r.attempts.length===1?'attempt':'attempts'}${failedAttempts?` · ${failedAttempts} failed`:''}`,failedAttempts?'bad':''):''}</summary><div class="body">${r.in_progress?'<p class="muted">This round is still running. Its kernel, profile, summary and results appear when it finishes.</p>':`<p class="run-path">${esc(r.path)}</p>${fold('Kernel',files(r.path+'/kernel/'))}${fold(state.run.summary.method==='single_agent'?'Profile · returned to the agent':state.run.summary.method==='cudaforge'?'Profile · saved for inspection (the Judge sees only the fixed metric list in its prompt)':'Profile · what Finder reads',profileView(r))}${fold('Summary',`<div data-file="${esc(r.path+'/summary.md')}" data-binary="false"></div>`)}${fold('Results · correctness & performance',resultsBody)}`}${r.number===0?'':`<div class="conversation" data-round-transcript="${r.number}"></div>`}</div></details>`;
 }
 // A final answer is a JSON value, sometimes inside a code fence or after a short preface.
 function jsonAnswer(content) {
@@ -129,7 +129,7 @@ function eventTime(value) {
   return Number.isFinite(value)?new Date(value*1000).toLocaleTimeString([], {hour12:false}):'';
 }
 function transcriptCard(event,body,title,subtitle='') {
-  const role=event.role==='single_agent'?'Agent':event.role[0].toUpperCase()+event.role.slice(1);
+  const role=event.label||(event.role==='single_agent'?'Agent':event.role[0].toUpperCase()+event.role.slice(1));
   return `<article class="trace-event" data-transcript-event data-kind="${event.kind}" ${event.prompt_type?`data-prompt="${event.prompt_type}"`: ''} data-role="${esc(event.role)}" data-step="${event.step??''}"><div class="event-time">${esc(eventTime(event.time))}${event.step!=null?`<span>Turn ${esc(event.step)}</span>`:''}</div><details class="card event-card ${event.kind}"><summary>${badge(role,event.role)}<strong class="summary-text">${title}${subtitle?`<small>${esc(subtitle)}</small>`:''}</strong></summary><div class="body">${body}</div></details></article>`;
 }
 function transcriptEvent(event) {
@@ -189,9 +189,33 @@ function handoffSummary(trace) {
   const base=result.base_round!=null?`<span class="handoff-strategy">Build on round ${esc(result.base_round)}</span>`:'';
   return base+names.filter(n=>typeof n==='string').map(n=>`<span class="handoff-strategy">${esc(n)}</span>`).join('')||'<p class="muted">No finalized selection saved.</p>';
 }
+// Method cudaforge: plain model calls without tools, saved per round as [{agent, system, user, reply}].
+async function cudaforgeTranscript(node,round,id,request) {
+  let calls=[],html='';
+  if(round.traces.cudaforge)try{calls=JSON.parse(await file(round.traces.cudaforge,id));}catch(e){html+=`<p class="error">Judge and Coder calls unavailable: ${esc(e.message)}</p>`;}
+  if(request!==state.request||!node.isConnected)return;
+  const repair=calls.some(c=>c.agent==='judge'&&/correctness auditor/.test(c.system||''));
+  const stages=[['judge','finder','Judge',repair?'Name the one critical issue':'Name one bottleneck and one optimisation',repair?'The previous round failed. One model call reads the error and the kernel and returns one issue with a fix hint.':'One model call, no tools. Reads the task, the previous round\'s kernel and CudaForge\'s fixed list of Nsight Compute metrics, and returns exactly one optimisation as JSON.'],
+    ['coder','fixer','Coder',repair?'Repair the kernel':'Apply the optimisation','One model call, no tools. Receives the previous round\'s kernel and the Judge\'s reply, and returns the complete new kernel file. One submission per round; a failure is repaired in the next round.']];
+  for(const [index,[agent,style,label,action,explanation]] of stages.entries()) {
+    const own=calls.filter(c=>c.agent===agent);
+    const stageId=`round-${round.number}-${agent}`;
+    html+=`<details class="agent-stage ${style}" id="${stageId}" data-agent-role="${style}" open><summary class="stage-header"><span class="stage-number">${index+1}</span><div class="stage-heading"><h3 id="${stageId}-title">${label}<span>${action}</span></h3><p>${explanation}</p></div><span class="stage-status">${own.length?'Call saved':'No saved call'}</span></summary><div class="stage-content"><p class="stage-counts">${own.length} model ${own.length===1?'call':'calls'} <span>·</span> no tools</p><div class="stage-transcript">`;
+    for(const call of own) {
+      const event={role:style,label};
+      if(call.system)html+=transcriptCard({...event,kind:'prompt',prompt_type:'system'},`<div class="prompt-panel">${panel('System prompt',call.system)}</div>`,'System prompt');
+      html+=transcriptCard({...event,kind:'prompt',prompt_type:'input'},`<div class="prompt-panel">${panel('Input prompt',call.user)}</div>`,'Input prompt',agent==='judge'?'Task, kernel and metrics':'Kernel and the Judge\'s reply');
+      html+=transcriptCard({...event,kind:'assistant'},panel(agent==='judge'?'Judge reply':'Coder reply · new kernel file',call.reply||'(empty reply)'),'Response',String(call.reply||'').replace(/\s+/g,' ').slice(0,150));
+    }
+    if(!own.length)html+=`<p class="empty">No ${label} call saved yet.</p>`;
+    html+='</div></div></details>';
+  }
+  node.innerHTML=html;
+}
 async function roundTranscript(node) {
   const id=state.id,run=state.run,request=state.request;
   const round=run.rounds.find(r=>r.number===Number(node.dataset.roundTranscript));
+  if(round.traces.cudaforge||run.summary.method==='cudaforge')return cudaforgeTranscript(node,round,id,request);
   const roles=round.traces.single_agent||run.summary.method==='single_agent'?['single_agent']:['finder','fixer'];
   let responses=[],html='';
   try{responses=await events(id,run);}catch(e){html+=`<p class="error">Provider response log unavailable: ${esc(e.message)}</p>`;}
